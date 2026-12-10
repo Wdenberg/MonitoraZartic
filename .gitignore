@@ -1,0 +1,20 @@
+# Segredos
+.env
+config.json
+
+# Dados gerados
+*.db
+*.db-wal
+*.db-shm
+dados/
+exportacoes/
+
+# Python
+__pycache__/
+*.pyc
+
+# Backups e lixo
+*.bak
+*.orig
+*~
+.DS_Store

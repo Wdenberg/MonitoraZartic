@@ -1,0 +1,11 @@
+# Monitor de Rede
+#
+# O projeto roda apenas com a biblioteca padrao do Python 3.8+.
+# Nao e preciso instalar nada com pip.
+#
+# Opcional: python-dotenv (se instalado, e usado para ler o .env;
+# sem ele, o carregador embutido faz o mesmo trabalho).
+#   pip install python-dotenv
+#
+# Pacotes do sistema (Debian):
+#   apt install iputils-ping iproute2 smartmontools

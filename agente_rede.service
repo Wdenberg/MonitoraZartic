@@ -1,0 +1,35 @@
+[Unit]
+Description=Monitor de Rede - agente de coleta
+Documentation=file:///opt/monitor-rede/README.md
+After=network-online.target
+Wants=network-online.target
+StartLimitBurst=5
+StartLimitIntervalSec=120
+
+[Service]
+Type=simple
+# Roda como root apenas porque o smartctl precisa ler os discos.
+# O grupo "monitor" + UMask fazem o banco ficar gravavel pela API (que nao e root).
+User=root
+Group=monitor
+UMask=0007
+WorkingDirectory=/opt/monitor-rede
+EnvironmentFile=/opt/monitor-rede/.env
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/python3 /opt/monitor-rede/agente_rede.py
+Restart=always
+RestartSec=10
+
+# Endurecimento (o agente so escreve na pasta do projeto)
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/opt/monitor-rede
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target

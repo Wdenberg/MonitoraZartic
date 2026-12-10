@@ -1,0 +1,844 @@
+# -*- coding: utf-8 -*-
+"""Testes do Monitor de Rede (somente stdlib).
+
+Rodar na raiz do projeto:  python3 -m unittest discover -s tests -v
+"""
+import base64
+import hashlib
+import importlib.util
+import json
+import os
+import shutil
+import sqlite3
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import urllib.error
+import urllib.parse
+import urllib.request
+import xml.etree.ElementTree as ET
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+RAIZ = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, RAIZ)
+
+from monitor import config as mconfig  # noqa: E402
+from monitor import db, exportacao, geo  # noqa: E402
+import agente_rede  # noqa: E402
+
+PNG_1PX = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==")
+JPEG_FAKE = b"\xff\xd8\xff\xe0" + b"0" * 100 + b"\xff\xd9"
+
+
+def limpar_env():
+    for chave in list(os.environ):
+        if chave in mconfig.CAMPOS or chave in ("REDE", "PREFIXO", "IP_INICIO", "IP_FIM", "MONITOR_ENV_FILE"):
+            del os.environ[chave]
+
+
+class FakeNotificador:
+    def __init__(self):
+        self.mensagens = []
+
+    def enviar(self, msg):
+        self.mensagens.append(msg)
+
+
+# ---------------------------------------------------------------------------
+class TesteConfig(unittest.TestCase):
+    def setUp(self):
+        limpar_env()
+
+    def test_precedencia_env_sobre_json_e_cli_sobre_env(self):
+        pasta = tempfile.mkdtemp()
+        with open(os.path.join(pasta, "c.json"), "w") as f:
+            json.dump({"INTERVALO": 30, "GATEWAY": "10.0.0.1", "LIMITE_LATENCIA": 50}, f)
+        os.environ["INTERVALO"] = "45"
+        cfg = mconfig.carregar_config(cli={"LIMITE_LATENCIA": 99.0},
+                                      caminho_json=os.path.join(pasta, "c.json"), ler_env=False)
+        self.assertEqual(cfg.intervalo, 45)          # env > json
+        self.assertEqual(cfg.gateway, "10.0.0.1")    # json > padrao
+        self.assertEqual(cfg.limite_latencia, 99.0)  # cli > tudo
+
+    def test_legado_rede_e_multiplas_redes(self):
+        os.environ["REDE"] = "192.168.5.0/24"
+        cfg = mconfig.carregar_config(ler_env=False, caminho_json="/nao/existe")
+        self.assertEqual(cfg.redes, ["192.168.5.0/24"])
+        self.assertEqual(len(cfg.ips_monitorados()), 254)
+        os.environ["REDES"] = "10.0.0.0/30, 10.0.1.0/30,10.0.0.0/30"
+        cfg = mconfig.carregar_config(ler_env=False, caminho_json="/nao/existe")
+        self.assertEqual(cfg.ips_monitorados(), ["10.0.0.1", "10.0.0.2", "10.0.1.1", "10.0.1.2"])
+
+    def test_legado_faixa_parcial(self):
+        os.environ.update({"PREFIXO": "192.168.1.", "IP_INICIO": "10", "IP_FIM": "12"})
+        cfg = mconfig.carregar_config(ler_env=False, caminho_json="/nao/existe")
+        self.assertEqual(cfg.ips_monitorados(), ["192.168.1.10", "192.168.1.11", "192.168.1.12"])
+
+    def test_valor_invalido_vira_aviso(self):
+        os.environ["INTERVALO"] = "abc"
+        cfg = mconfig.carregar_config(ler_env=False, caminho_json="/nao/existe")
+        self.assertEqual(cfg.intervalo, 60)
+        self.assertTrue(any("INTERVALO" in a for a in cfg.avisos))
+
+    def test_sem_segredos_padrao(self):
+        cfg = mconfig.Config()
+        self.assertEqual(cfg.bot_token, "")
+        self.assertEqual(cfg.dash_pass, "")
+
+    def test_limite_de_ips(self):
+        os.environ["REDES"] = "10.0.0.0/16"
+        cfg = mconfig.carregar_config(ler_env=False, caminho_json="/nao/existe")
+        self.assertEqual(len(cfg.ips_monitorados()), mconfig.MAX_IPS_VARREDURA)
+
+    def test_config_mapa_geografico(self):
+        cfg = mconfig.carregar_config(ler_env=False, caminho_json="/nao/existe")
+        self.assertEqual(cfg.mapa_tile_url, "https://tile.openstreetmap.org/{z}/{x}/{y}.png")
+        self.assertIn("OpenStreetMap</a> contributors", cfg.mapa_tile_atribuicao)
+        self.assertEqual((cfg.mapa_zoom_max, cfg.mapa_centro_padrao, cfg.nominatim_ativo), (19, None, True))
+        os.environ.update({"MAPA_CENTRO_PADRAO": "-8.2861218,-34.9487207", "NOMINATIM_ATIVO": "0",
+                           "MAPA_ZOOM_MAX": "18", "NOMINATIM_URL": "http://10.0.0.2:8080/search"})
+        cfg = mconfig.carregar_config(ler_env=False, caminho_json="/nao/existe")
+        self.assertEqual(cfg.mapa_centro_padrao, (-8.2861218, -34.9487207))
+        self.assertEqual((cfg.mapa_zoom_max, cfg.nominatim_ativo, cfg.nominatim_url),
+                         (18, False, "http://10.0.0.2:8080/search"))
+        os.environ["MAPA_CENTRO_PADRAO"] = "https://www.google.com/maps/@-8.1,-34.9,15z"
+        self.assertEqual(mconfig.carregar_config(ler_env=False, caminho_json="/nao/existe").mapa_centro_padrao,
+                         (-8.1, -34.9))
+
+    def test_config_mapa_valores_invalidos_viram_aviso(self):
+        os.environ.update({"MAPA_CENTRO_PADRAO": "longe daqui", "MAPA_ZOOM_MAX": "30",
+                           "MAPA_TILE_URL": "ftp://tiles/{z}/{x}/{y}.png", "NOMINATIM_URL": "nominatim"})
+        cfg = mconfig.carregar_config(ler_env=False, caminho_json="/nao/existe")
+        self.assertEqual((cfg.mapa_centro_padrao, cfg.mapa_zoom_max), (None, 19))
+        self.assertTrue(cfg.mapa_tile_url.startswith("https://tile.openstreetmap.org/"))
+        self.assertTrue(cfg.nominatim_url.startswith("https://nominatim.openstreetmap.org/"))
+        for chave in ("MAPA_CENTRO_PADRAO", "MAPA_ZOOM_MAX", "MAPA_TILE_URL", "NOMINATIM_URL"):
+            self.assertTrue(any(chave in a for a in cfg.avisos), chave)
+
+    def test_dotenv_simples_aspas(self):
+        caminho = os.path.join(tempfile.mkdtemp(), ".env")
+        with open(caminho, "w") as f:
+            f.write('# c\nDASH_PASS="abc def"\nexport CHAT_ID=123\n')
+        mconfig._carregar_dotenv_simples(caminho)
+        self.assertEqual(os.environ["DASH_PASS"], "abc def")
+        self.assertEqual(os.environ["CHAT_ID"], "123")
+
+
+# ---------------------------------------------------------------------------
+class TesteBanco(unittest.TestCase):
+    def setUp(self):
+        self.pasta = tempfile.mkdtemp()
+        self.caminho = os.path.join(self.pasta, "t.db")
+        self.conn = db.conectar(self.caminho)
+        db.inicializar(self.conn, {"10.0.0.1": "Roteador"})
+
+    def test_wal_e_conhecidos(self):
+        self.assertEqual(self.conn.execute("PRAGMA journal_mode").fetchone()[0], "wal")
+        self.assertEqual(db.obter_dispositivo(self.conn, "10.0.0.1")["nome"], "Roteador")
+
+    def test_janela_latencia_usa_hora_local(self):
+        # Amostra de 30 min atras (hora local) precisa aparecer em horas=1
+        self.conn.execute("INSERT INTO historico_latencia (ip, timestamp, latencia_ms, status) "
+                          "VALUES ('10.0.0.1', ?, 5.0, 'online')", (db.instante_atras(1800),))
+        self.conn.execute("INSERT INTO historico_latencia (ip, timestamp, latencia_ms, status) "
+                          "VALUES ('10.0.0.1', ?, 9.0, 'online')", (db.instante_atras(7200),))
+        self.conn.commit()
+        r1 = db.historico_latencia(self.conn, "10.0.0.1", 1)
+        r3 = db.historico_latencia(self.conn, "10.0.0.1", 3)
+        self.assertEqual(r1["estatisticas"]["quantidade"], 1)
+        self.assertEqual(r3["estatisticas"]["quantidade"], 2)
+        self.assertEqual(r3["estatisticas"]["max"], 9.0)
+
+    def test_limpeza(self):
+        velho, novo = db.instante_atras(10 * 86400), db.agora()
+        for ts in (velho, novo):
+            self.conn.execute("INSERT INTO historico_latencia (ip, timestamp, latencia_ms, status) "
+                              "VALUES ('x', ?, 1, 'online')", (ts,))
+            self.conn.execute("INSERT INTO discos_smart (timestamp, dispositivo) VALUES (?, '/dev/sda')", (ts,))
+        self.conn.commit()
+        removidos = db.limpar_antigos(self.conn, 7, 30, 180)
+        self.assertEqual(removidos["historico_latencia"], 1)
+        self.assertEqual(removidos["discos_smart"], 0)
+
+    def test_senha_camera_nao_vaza(self):
+        self.conn.execute("UPDATE dispositivos SET camera_senha='segredo' WHERE ip='10.0.0.1'")
+        self.conn.commit()
+        d = db.obter_dispositivo(self.conn, "10.0.0.1")
+        self.assertNotIn("camera_senha", d)
+        self.assertEqual(d["tem_senha_camera"], 1)
+        self.assertNotIn("segredo", json.dumps(db.listar_dispositivos(self.conn)))
+
+    def test_migracao_banco_antigo(self):
+        antigo = os.path.join(self.pasta, "antigo.db")
+        c = sqlite3.connect(antigo)
+        c.executescript("""
+            CREATE TABLE dispositivos (ip TEXT PRIMARY KEY, mac TEXT DEFAULT '', nome TEXT DEFAULT '',
+              status TEXT DEFAULT 'offline', latencia REAL DEFAULT 0, ultimo_visto TEXT DEFAULT '',
+              primeira_vista TEXT NOT NULL, conhecido INTEGER DEFAULT 0,
+              contador_online INTEGER DEFAULT 0, contador_offline INTEGER DEFAULT 0,
+              contador_eventos INTEGER DEFAULT 0);
+            CREATE TABLE discos_smart (id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp TEXT NOT NULL,
+              dispositivo TEXT NOT NULL, modelo TEXT NOT NULL DEFAULT '', serial TEXT NOT NULL DEFAULT '',
+              status TEXT NOT NULL DEFAULT 'UNKNOWN', temperatura REAL, desgaste_percentual REAL,
+              atribuidos_criticos TEXT NOT NULL DEFAULT '');
+            INSERT INTO dispositivos (ip, primeira_vista) VALUES ('1.1.1.1', '2026-01-01 00:00:00');
+            INSERT INTO discos_smart (timestamp, dispositivo, atribuidos_criticos) VALUES ('t', '/dev/sda', '[]');
+        """)
+        c.commit()
+        c.close()
+        conn = db.conectar(antigo)
+        db.inicializar(conn)
+        self.assertEqual(db.obter_dispositivo(conn, "1.1.1.1")["silenciado"], 0)
+        self.assertEqual(db.ultimos_discos(conn)[0]["atributos_criticos"], "[]")
+        db.inicializar(conn)  # idempotente
+
+    def test_migracao_mapa_pontos_chave_ip_e_mapa(self):
+        antigo = os.path.join(self.pasta, "mapa_antigo.db")
+        c = sqlite3.connect(antigo)
+        c.executescript("""
+            CREATE TABLE mapas (id INTEGER PRIMARY KEY AUTOINCREMENT, nome TEXT NOT NULL,
+              arquivo TEXT NOT NULL, largura INTEGER DEFAULT 0, altura INTEGER DEFAULT 0,
+              ordem INTEGER DEFAULT 0, criado TEXT NOT NULL);
+            CREATE TABLE mapa_pontos (ip TEXT PRIMARY KEY, mapa_id INTEGER NOT NULL,
+              x REAL NOT NULL, y REAL NOT NULL);
+            CREATE INDEX idx_mapa_pontos_mapa ON mapa_pontos(mapa_id);
+            INSERT INTO mapas (nome, arquivo, criado) VALUES ('Terreo', 'a.png', 't'), ('Bloco B', 'b.png', 't');
+            INSERT INTO mapa_pontos VALUES ('10.0.0.5', 1, 25.5, 70), ('10.0.0.6', 2, 10, 20);
+        """)
+        c.commit()
+        c.close()
+        conn = db.conectar(antigo)
+        db.inicializar(conn)
+        self.assertEqual(db._chave_primaria(conn, "mapa_pontos"), ["ip", "mapa_id"])
+        mapas = db.listar_mapas(conn)
+        self.assertEqual([(m["nome"], m["tipo"], m["endereco"]) for m in mapas],
+                         [("Terreo", "planta", ""), ("Bloco B", "planta", "")])
+        self.assertEqual(mapas[0]["pontos"], [{"ip": "10.0.0.5", "mapa_id": 1, "x": 25.5, "y": 70.0,
+                                               "lat": None, "lng": None}])
+        self.assertEqual(mapas[1]["pontos"][0]["ip"], "10.0.0.6")
+        # mesma camera na planta e num mapa geografico (x/y agora aceitam NULL)
+        conn.execute("INSERT INTO mapas (nome, arquivo, criado, tipo, centro_lat, centro_lng, zoom) "
+                     "VALUES ('Paiva', '', 't', 'osm', -8.28, -34.94, 16)")
+        db.salvar_ponto(conn, "10.0.0.5", 3, lat=-8.2855, lng=-34.9481)
+        conn.commit()
+        self.assertEqual(conn.execute("SELECT COUNT(*) FROM mapa_pontos WHERE ip = '10.0.0.5'").fetchone()[0], 2)
+        # idempotente: rodar de novo nao recria nem perde nada
+        db.inicializar(conn)
+        db.inicializar(conn)
+        self.assertEqual(conn.execute("SELECT COUNT(*) FROM mapa_pontos").fetchone()[0], 3)
+        self.assertIn("idx_mapa_pontos_mapa", [l[1] for l in conn.execute("PRAGMA index_list(mapa_pontos)")])
+        tabelas = [l[0] for l in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")]
+        self.assertNotIn("mapa_pontos_novo", tabelas)
+        self.assertIn("cache_geocodificacao", tabelas)
+        self.assertEqual(db.remover_ponto(conn, "10.0.0.5", 3), 1)
+        self.assertEqual(db.listar_mapas(conn)[0]["pontos"][0]["x"], 25.5)
+        conn.close()
+
+    def test_banco_novo_ja_tem_chave_composta(self):
+        self.assertEqual(db._chave_primaria(self.conn, "mapa_pontos"), ["ip", "mapa_id"])
+        db.inicializar(self.conn)
+        self.assertEqual(db._chave_primaria(self.conn, "mapa_pontos"), ["ip", "mapa_id"])
+
+    def test_cache_geocodificacao_retencao(self):
+        self.conn.execute("INSERT INTO cache_geocodificacao VALUES ('velha', '[]', ?)",
+                          (db.instante_atras(31 * 86400),))
+        db.cache_geo_salvar(self.conn, "nova", [{"nome": "X", "lat": 1.0, "lng": 2.0, "tipo": ""}])
+        self.assertIsNone(db.cache_geo_obter(self.conn, "velha"))
+        self.assertEqual(db.cache_geo_obter(self.conn, "nova")[0]["lat"], 1.0)
+        removidos = db.limpar_antigos(self.conn, 7, 30, 180)
+        self.assertEqual(removidos["cache_geocodificacao"], 1)
+        self.assertEqual(self.conn.execute("SELECT consulta FROM cache_geocodificacao").fetchall()[0][0], "nova")
+
+
+# ---------------------------------------------------------------------------
+class TesteHisterese(unittest.TestCase):
+    def setUp(self):
+        self.conn = db.conectar(os.path.join(tempfile.mkdtemp(), "h.db"))
+        db.inicializar(self.conn, {"10.0.0.1": "Gateway"})
+        self.cfg = mconfig.Config(gateway="10.0.0.1", falhas_para_offline=3, leituras_instabilidade=3,
+                                  limite_latencia=100.0, dispositivos_conhecidos={"10.0.0.1": "Gateway"})
+        self.estado = agente_rede.EstadoAgente()
+        self.notif = FakeNotificador()
+        self.primeira = True
+
+    def varrer(self, resultados, macs=None):
+        resultados = dict(resultados)
+        resultados.setdefault("10.0.0.1", (True, 1.0))
+        agente_rede.processar_varredura(self.conn, self.cfg, self.estado, self.notif,
+                                        resultados, macs or {}, self.primeira)
+        self.primeira = False
+
+    def tipos(self):
+        return [r[0] for r in self.conn.execute("SELECT tipo FROM eventos ORDER BY id")]
+
+    def status(self, ip):
+        return db.obter_dispositivo(self.conn, ip)["status"]
+
+    def test_saiu_so_depois_de_n_falhas_e_retornou(self):
+        self.varrer({"10.0.0.5": (True, 5.0)})
+        self.assertEqual(self.tipos(), ["NOVO"])
+        self.varrer({"10.0.0.5": (False, 0)})
+        self.varrer({"10.0.0.5": (False, 0)})
+        self.assertEqual(self.status("10.0.0.5"), "online")   # ainda tolerando
+        self.assertNotIn("SAIU", self.tipos())
+        self.varrer({"10.0.0.5": (False, 0)})
+        self.assertEqual(self.status("10.0.0.5"), "offline")
+        self.assertEqual(self.tipos().count("SAIU"), 1)
+        self.varrer({"10.0.0.5": (False, 0)})
+        self.assertEqual(self.tipos().count("SAIU"), 1)       # nao repete
+        self.varrer({"10.0.0.5": (True, 3.0)})
+        self.assertEqual(self.tipos()[-1], "RETORNOU")
+
+    def test_falha_isolada_nao_gera_evento(self):
+        self.varrer({"10.0.0.5": (True, 5.0)})
+        for online in (False, True, False, False, True):
+            self.varrer({"10.0.0.5": (online, 5.0 if online else 0)})
+        self.assertEqual(self.tipos(), ["NOVO"])
+
+    def test_instabilidade_com_histerese(self):
+        self.varrer({"10.0.0.5": (True, 5.0)})
+        for lat in (150, 150, 20, 150, 150):   # nunca 3 seguidas
+            self.varrer({"10.0.0.5": (True, lat)})
+        self.assertNotIn("INSTABILIDADE", self.tipos())
+        self.varrer({"10.0.0.5": (True, 150)})  # 3a seguida
+        self.assertEqual(self.tipos().count("INSTABILIDADE"), 1)
+        self.varrer({"10.0.0.5": (True, 20)})
+        self.varrer({"10.0.0.5": (True, 150)})
+        self.assertEqual(self.tipos().count("INSTABILIDADE"), 1)  # ainda marcado instavel
+        self.assertIn("10.0.0.5", self.estado.instaveis)
+
+    def test_limite_por_dispositivo(self):
+        self.varrer({"10.0.0.5": (True, 5.0)})
+        self.conn.execute("UPDATE dispositivos SET limite_latencia=500 WHERE ip='10.0.0.5'")
+        for _ in range(4):
+            self.varrer({"10.0.0.5": (True, 300)})
+        self.assertNotIn("INSTABILIDADE", self.tipos())
+
+    def test_silenciado_registra_mas_nao_notifica(self):
+        self.varrer({"10.0.0.5": (True, 5.0)})
+        self.conn.execute("UPDATE dispositivos SET silenciado=1 WHERE ip='10.0.0.5'")
+        antes = len(self.notif.mensagens)
+        for _ in range(3):
+            self.varrer({"10.0.0.5": (False, 0)})
+        self.assertIn("SAIU", self.tipos())
+        self.assertEqual(len(self.notif.mensagens), antes)
+
+    def test_bloqueado_ignorado(self):
+        self.varrer({"10.0.0.5": (True, 5.0)})
+        self.conn.execute("UPDATE dispositivos SET bloqueado=1 WHERE ip='10.0.0.5'")
+        for _ in range(4):
+            self.varrer({"10.0.0.5": (False, 0)})
+        self.assertEqual(self.status("10.0.0.5"), "online")
+
+    def test_gateway_com_tolerancia(self):
+        self.varrer({})
+        self.varrer({"10.0.0.1": (False, 0)})
+        self.assertNotIn("GATEWAY_CAIU", self.tipos())
+        self.varrer({"10.0.0.1": (False, 0)})
+        self.varrer({"10.0.0.1": (False, 0)})
+        self.assertEqual(self.tipos().count("GATEWAY_CAIU"), 1)
+        self.varrer({"10.0.0.1": (True, 1.0)})
+        self.assertEqual(self.tipos()[-1], "GATEWAY_ONLINE")
+        self.assertNotIn("SAIU", self.tipos())
+
+    def test_telegram_escapa_html(self):
+        self.varrer({"10.0.0.5": (True, 5.0)})
+        self.conn.execute("UPDATE dispositivos SET nome='<b>A&B</b>' WHERE ip='10.0.0.5'")
+        for _ in range(3):
+            self.varrer({"10.0.0.5": (False, 0)})
+        msg = self.notif.mensagens[-1]
+        self.assertIn("&lt;b&gt;A&amp;B&lt;/b&gt;", msg)
+        self.assertNotIn("<b>A&B</b>", msg)
+
+    def test_ip_fantasma_nao_cria_linha(self):
+        self.varrer({"10.0.0.9": (False, 0)})
+        self.assertIsNone(db.obter_dispositivo(self.conn, "10.0.0.9"))
+        self.varrer({"10.0.0.9": (False, 0)}, macs={"10.0.0.9": "AA:BB:CC:DD:EE:FF"})
+        self.assertEqual(db.obter_dispositivo(self.conn, "10.0.0.9")["mac"], "AA:BB:CC:DD:EE:FF")
+
+
+# ---------------------------------------------------------------------------
+class TesteSmartEPing(unittest.TestCase):
+    def test_formato_oficial_smartctl(self):
+        dados = {
+            "model_name": "Samsung SSD 870", "serial_number": "S1",
+            "smart_status": {"passed": True}, "temperature": {"current": 38},
+            "ata_smart_attributes": {"table": [
+                {"name": "Reallocated_Sector_Ct", "value": 100, "raw": {"value": 0}},
+                {"name": "Wear_Leveling_Count", "value": 97, "raw": {"value": 12}}]},
+        }
+        snap = agente_rede._extrair_dados_smart(dados, "/dev/sda")
+        self.assertEqual((snap["modelo"], snap["status"], snap["temperatura"]), ("Samsung SSD 870", "PASSED", 38.0))
+        self.assertEqual(snap["desgaste_percentual"], 97.0)
+        self.assertIn("REALLOCATED", snap["atributos_criticos"])
+
+    def test_nvme_e_falha(self):
+        dados = {"smart_status": {"passed": False},
+                 "nvme_smart_health_information_log": {"percentage_used": 7}}
+        snap = agente_rede._extrair_dados_smart(dados, "/dev/nvme0")
+        self.assertEqual(snap["status"], "FAILED")
+        self.assertEqual(snap["desgaste_percentual"], 7.0)
+
+    def test_alerta_smart_cooldown(self):
+        conn = db.conectar(os.path.join(tempfile.mkdtemp(), "s.db"))
+        db.inicializar(conn)
+        mon = agente_rede.MonitorSmart(mconfig.Config(smart_temp_max=50, smart_alerta_cooldown=3600), None)
+        quente = {"dispositivo": "/dev/sda", "status": "PASSED", "temperatura": 60,
+                  "desgaste_percentual": None, "modelo": "", "serial": "", "atributos_criticos": "[]"}
+        self.assertTrue(mon.avaliar(conn, quente))
+        self.assertFalse(mon.avaliar(conn, quente))
+
+    def test_parse_portas(self):
+        self.assertEqual(agente_rede.parse_portas("554, 80;x,99999,0"), [554, 80])
+
+    def test_testar_portas(self):
+        servidor = ThreadingHTTPServer(("127.0.0.1", 0), BaseHTTPRequestHandler)
+        porta = servidor.server_address[1]
+        ok, lat = agente_rede.testar_portas("127.0.0.1", [1, porta], timeout=0.5)
+        servidor.server_close()
+        self.assertTrue(ok)
+        self.assertGreaterEqual(lat, 0)
+
+
+# ---------------------------------------------------------------------------
+class TesteGeo(unittest.TestCase):
+    """Mesmos casos documentados no README para o campo "Colar link" do dashboard."""
+
+    def test_links_do_google_maps_e_coordenadas(self):
+        esperado = (-8.2861218, -34.9487207)
+        casos = [
+            "https://www.google.com/maps/place/Reserva+do+Paiva/@-8.2861218,-34.9487207,3042m/data=!3m1!1e3",
+            "https://www.google.com/maps/@-8.2861218,-34.9487207,17z",
+            "https://www.google.com/maps?q=-8.2861218,-34.9487207",
+            "https://maps.google.com/?q=-8.2861218,%20-34.9487207&z=17",
+            "https://www.google.com/maps/search/?api=1&query=-8.2861218%2C-34.9487207",
+            "https://www.google.com/maps/place/X/data=!4m6!3m5!1s0x0:0x0!8m2!3d-8.2861218!4d-34.9487207",
+            "-8.2861218, -34.9487207",
+            "-8.2861218,-34.9487207",
+            "  (-8.2861218; -34.9487207) ",
+        ]
+        for texto in casos:
+            self.assertEqual(geo.extrair_coordenadas(texto), esperado, texto)
+        for texto in ("", None, "Reserva do Paiva", "https://maps.app.goo.gl/AbCdEf123",
+                      "91, 10", "10, 181", "-8.28", "1234.5,10"):
+            self.assertIsNone(geo.extrair_coordenadas(texto), texto)
+
+    def test_origem_csp_dos_tiles(self):
+        self.assertEqual(geo.origem_csp("https://tile.openstreetmap.org/{z}/{x}/{y}.png"),
+                         "https://tile.openstreetmap.org")
+        self.assertEqual(geo.origem_csp("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"),
+                         "https://*.tile.openstreetmap.org")
+        self.assertEqual(geo.origem_csp("http://10.0.0.2:8080/tiles/{z}/{x}/{y}.png"), "http://10.0.0.2:8080")
+        self.assertEqual(geo.origem_csp("/tiles/{z}/{x}/{y}.png"), "")
+        self.assertEqual(geo.origem_csp("https://x.com;script-src*/{z}/{x}/{y}"), "")
+
+    def test_normalizar_consulta_e_user_agent(self):
+        self.assertEqual(geo.normalizar_consulta("  Reserva   DO\tPaiva "), "reserva do paiva")
+        self.assertRegex(geo.user_agent(""), r"^MonitorRede/\d+\.\d+")
+        self.assertEqual(geo.user_agent("ti@empresa.com.br"), "MonitorRede/%s (+ti@empresa.com.br)" % geo.__version__)
+
+    def test_kml_escapa_xml(self):
+        pontos = [{"mapa_id": 1, "mapa": "A & B", "ip": "10.0.0.5", "nome": 'Cam <1> & "x"\x01',
+                   "tipo": "camera", "status": "offline", "lat": -8.5, "lng": -34.25}]
+        raiz = ET.fromstring(exportacao.para_kml(pontos, "T<>"))
+        ns = {"k": "http://www.opengis.net/kml/2.2"}
+        self.assertEqual(raiz.find("k:Document/k:Folder/k:name", ns).text, "A & B")
+        marca = raiz.find(".//k:Placemark", ns)
+        self.assertEqual(marca.find("k:name", ns).text, 'Cam <1> & "x"')
+        self.assertEqual(marca.find("k:Point/k:coordinates", ns).text, "-34.2500000,-8.5000000,0")
+        self.assertEqual(marca.find("k:styleUrl", ns).text, "#offline")
+
+
+# ---------------------------------------------------------------------------
+# Nominatim falso: registra cada pedido (instante, parametros, User-Agent)
+class NominatimFalso(BaseHTTPRequestHandler):
+    pedidos = []
+
+    def log_message(self, *a):
+        pass
+
+    def do_GET(self):
+        url = urllib.parse.urlsplit(self.path)
+        NominatimFalso.pedidos.append((time.monotonic(), dict(urllib.parse.parse_qsl(url.query)),
+                                       self.headers.get("User-Agent", "")))
+        corpo = json.dumps([
+            {"place_id": 1, "lat": "-8.2861218", "lon": "-34.9487207", "category": "place",
+             "type": "suburb", "display_name": "Reserva do Paiva, Cabo de Santo Agostinho, PE, Brasil"},
+            {"place_id": 2, "lat": "nao-e-numero", "lon": "0", "display_name": "descartado"},
+        ]).encode("utf-8")
+        self.send_response(200 if url.path == "/search" else 404)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(corpo)))
+        self.end_headers()
+        self.wfile.write(corpo)
+
+
+# ---------------------------------------------------------------------------
+# Camera falsa com autenticacao Digest (como a Hikvision)
+class CameraFalsa(BaseHTTPRequestHandler):
+    USUARIO, SENHA, REALM, NONCE = "visor", "cam123", "IP Camera", "abc123"
+    chamadas = 0
+
+    def log_message(self, *a):
+        pass
+
+    def do_GET(self):
+        CameraFalsa.chamadas += 1
+        if self.path != "/ISAPI/Streaming/channels/101/picture":
+            self.send_response(404)
+            self.end_headers()
+            return
+        auth = self.headers.get("Authorization", "")
+        if auth.startswith("Digest ") and self._digest_ok(auth[7:]):
+            self.send_response(200)
+            self.send_header("Content-Type", "image/jpeg")
+            self.send_header("Content-Length", str(len(JPEG_FAKE)))
+            self.end_headers()
+            self.wfile.write(JPEG_FAKE)
+            return
+        self.send_response(401)
+        self.send_header("WWW-Authenticate", 'Digest realm="%s", nonce="%s", qop="auth"' % (self.REALM, self.NONCE))
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def _digest_ok(self, texto):
+        campos = {}
+        for parte in texto.split(","):
+            k, _, v = parte.strip().partition("=")
+            campos[k] = v.strip('"')
+        md5 = lambda s: hashlib.md5(s.encode()).hexdigest()  # noqa: E731
+        ha1 = md5("%s:%s:%s" % (self.USUARIO, self.REALM, self.SENHA))
+        ha2 = md5("GET:%s" % campos.get("uri"))
+        esperado = md5("%s:%s:%s:%s:%s:%s" % (ha1, campos.get("nonce"), campos.get("nc"),
+                                              campos.get("cnonce"), campos.get("qop"), ha2))
+        return campos.get("username") == self.USUARIO and campos.get("response") == esperado
+
+
+class TesteApi(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        limpar_env()
+        cls.pasta = tempfile.mkdtemp()
+        cls.camera = ThreadingHTTPServer(("127.0.0.1", 0), CameraFalsa)
+        threading.Thread(target=cls.camera.serve_forever, daemon=True).start()
+        porta_cam = cls.camera.server_address[1]
+        cls.nominatim = ThreadingHTTPServer(("127.0.0.1", 0), NominatimFalso)
+        threading.Thread(target=cls.nominatim.serve_forever, daemon=True).start()
+        os.environ.update({
+            "MONITOR_ENV_FILE": "/nao/existe", "BASE_DIR": cls.pasta, "DASH_USER": "admin",
+            "DASH_PASS": "senha-de-teste-123", "HOST_BIND": "127.0.0.1", "PORTA": "0",
+            "CAMERA_USER": "visor", "CAMERA_PASS": "cam123",
+            "SNAPSHOT_URL_PADRAO": "http://{ip}:%d/ISAPI/Streaming/channels/101/picture" % porta_cam,
+            "NOMINATIM_URL": "http://127.0.0.1:%d/search" % cls.nominatim.server_address[1],
+        })
+        spec = importlib.util.spec_from_file_location("api_teste", os.path.join(RAIZ, "dashboard", "api.py"))
+        cls.api = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.api)
+        conn = db.conectar(cls.api.CFG.caminho_banco)
+        db.inicializar(conn)
+        conn.execute("INSERT INTO dispositivos (ip, nome, status, primeira_vista, tipo) "
+                     "VALUES ('127.0.0.1', 'Cam', 'online', 'x', 'camera')")
+        conn.commit()
+        conn.close()
+        cls.servidor = ThreadingHTTPServer(("127.0.0.1", 0), cls.api.Manipulador)
+        threading.Thread(target=cls.servidor.serve_forever, daemon=True).start()
+        cls.base = "http://127.0.0.1:%d" % cls.servidor.server_address[1]
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.servidor.shutdown()
+        cls.camera.shutdown()
+        cls.nominatim.shutdown()
+        shutil.rmtree(cls.pasta, ignore_errors=True)
+
+    def req(self, metodo, caminho, corpo=None, auth=True, csrf=True, tipo="application/json", senha=None):
+        cabecalhos = {}
+        if auth:
+            cred = "admin:%s" % (senha or "senha-de-teste-123")
+            cabecalhos["Authorization"] = "Basic " + base64.b64encode(cred.encode()).decode()
+        if csrf:
+            cabecalhos["X-Monitor"] = "1"
+        dados = None
+        if corpo is not None:
+            dados = corpo if isinstance(corpo, bytes) else json.dumps(corpo).encode()
+            cabecalhos["Content-Type"] = tipo
+        r = urllib.request.Request(self.base + caminho, data=dados, method=metodo, headers=cabecalhos)
+        try:
+            with urllib.request.urlopen(r, timeout=10) as resp:
+                return resp.status, resp.read(), dict(resp.headers)
+        except urllib.error.HTTPError as e:
+            return e.code, e.read(), dict(e.headers)
+
+    def j(self, *a, **k):
+        codigo, corpo, _ = self.req(*a, **k)
+        return codigo, json.loads(corpo or b"{}")
+
+    def test_exige_autenticacao(self):
+        codigo, _, cab = self.req("GET", "/api/dispositivos", auth=False)
+        self.assertEqual(codigo, 401)
+        self.assertIn("Basic", cab.get("WWW-Authenticate", ""))
+        self.assertEqual(self.req("GET", "/", auth=False)[0], 401)
+
+    def test_paginas_e_cabecalhos_de_seguranca(self):
+        codigo, corpo, cab = self.req("GET", "/")
+        self.assertEqual(codigo, 200)
+        self.assertIn(b"Monitor de Rede", corpo)
+        self.assertIn("default-src 'self'", cab["Content-Security-Policy"])
+        self.assertNotIn("Access-Control-Allow-Origin", cab)
+        self.assertEqual(self.req("GET", "/api.py")[0], 404)
+        self.assertEqual(self.req("GET", "/../monitor/config.py")[0], 404)
+        _, js, _ = self.req("GET", "/app.js")
+        self.assertNotIn(b"senha-de-teste", js)
+
+    def test_crud_dispositivo_e_validacao(self):
+        self.assertEqual(self.req("POST", "/api/dispositivos", {"ip": "10.9.9.9"}, csrf=False)[0], 403)
+        self.assertEqual(self.j("POST", "/api/dispositivos", {"ip": "999.1.1.1"})[0], 400)
+        self.assertEqual(self.j("POST", "/api/dispositivos", {"ip": "10.9.9.9", "mac": "zz"})[0], 400)
+        codigo, r = self.j("POST", "/api/dispositivos", {"ip": "10.9.9.9", "nome": "<script>x</script>",
+                                                          "tipo": "camera", "portas": "554,80",
+                                                          "camera_senha": "s3gredo"})
+        self.assertEqual(codigo, 201, r)
+        self.assertEqual(self.j("POST", "/api/dispositivos", {"ip": "10.9.9.9"})[0], 409)
+        codigo, d = self.j("GET", "/api/dispositivos/10.9.9.9")
+        self.assertEqual((d["nome"], d["tipo"], d["portas"], d["tem_senha_camera"]),
+                         ("<script>x</script>", "camera", "554,80", 1))
+        self.assertNotIn("camera_senha", d)
+        self.assertEqual(self.j("PUT", "/api/dispositivos/10.9.9.9", {"tipo": "torradeira"})[0], 400)
+        self.assertEqual(self.j("PUT", "/api/dispositivos/10.9.9.9", {"limite_latencia": "500"})[0], 200)
+        self.assertEqual(self.j("GET", "/api/dispositivos/10.9.9.9")[1]["limite_latencia"], 500.0)
+        self.assertEqual(self.j("DELETE", "/api/dispositivos/10.9.9.9")[0], 200)
+        self.assertEqual(self.j("GET", "/api/dispositivos/10.9.9.9")[0], 404)
+
+    def test_parametros_invalidos(self):
+        self.assertEqual(self.j("GET", "/api/latencia?ip=1.2.3&horas=1")[0], 400)
+        self.assertEqual(self.j("GET", "/api/latencia?ip=1.2.3.4&horas=999")[0], 400)
+        self.assertEqual(self.j("GET", "/api/eventos?limite=abc")[0], 400)
+        self.assertEqual(self.j("GET", "/api/export/eventos?limite=abc")[0], 400)
+        self.assertEqual(self.j("GET", "/api/export/xyz")[0], 400)
+
+    def test_exportacao(self):
+        codigo, corpo, cab = self.req("GET", "/api/export/dispositivos?formato=csv")
+        self.assertEqual(codigo, 200)
+        self.assertIn("attachment", cab["Content-Disposition"])
+        self.assertTrue(corpo.decode().startswith("ip,mac,nome"))
+        self.assertNotIn(b"camera_senha", corpo)
+        codigo, dados = self.j("GET", "/api/export/eventos?formato=json&limite=5")
+        self.assertEqual(codigo, 200)
+        self.assertIsInstance(dados, list)
+
+    def test_mapa_upload_pontos_e_exclusao(self):
+        self.assertEqual(self.j("POST", "/api/mapas?nome=Teste", b"nao e imagem", tipo="image/png")[0], 400)
+        codigo, r = self.j("POST", "/api/mapas?nome=T%C3%A9rreo", PNG_1PX, tipo="image/png")
+        self.assertEqual(codigo, 201, r)
+        mapa_id = r["id"]
+        codigo, img, cab = self.req("GET", "/api/mapas/%d/imagem" % mapa_id)
+        self.assertEqual((codigo, img, cab["Content-Type"]), (200, PNG_1PX, "image/png"))
+        self.assertEqual(self.j("PUT", "/api/pontos/127.0.0.1", {"mapa_id": mapa_id, "x": 150, "y": 1})[0], 400)
+        self.assertEqual(self.j("PUT", "/api/pontos/127.0.0.1", {"mapa_id": mapa_id, "x": 25.5, "y": 70})[0], 200)
+        mapas = self.j("GET", "/api/mapas")[1]
+        self.assertEqual(mapas[0]["nome"], "Térreo")
+        self.assertEqual(mapas[0]["tipo"], "planta")
+        self.assertEqual(mapas[0]["pontos"], [{"ip": "127.0.0.1", "mapa_id": mapa_id, "x": 25.5, "y": 70.0,
+                                               "lat": None, "lng": None}])
+        self.assertEqual(self.j("PUT", "/api/mapas/%d" % mapa_id, {"nome": "Bloco A"})[0], 200)
+        self.assertEqual(self.j("DELETE", "/api/mapas/%d" % mapa_id)[0], 200)
+        self.assertEqual(self.j("GET", "/api/mapas")[1], [])
+        self.assertEqual(os.listdir(os.path.join(self.pasta, "dados", "mapas")), [])
+
+    def test_mapa_osm_pontos_e_exportacao_kml(self):
+        ip = "10.8.8.8"
+        nome = 'Câm <Portão> & "Saída"'
+        self.assertEqual(self.j("POST", "/api/dispositivos", {"ip": ip, "nome": nome, "tipo": "camera"})[0], 201)
+        criados = []
+        try:
+            base = {"tipo": "osm", "nome": "Reserva do Paiva", "centro_lat": -8.2861218,
+                    "centro_lng": -34.9487207, "zoom": 16, "endereco": "Cabo de Santo Agostinho - PE"}
+            for errado in ({"centro_lat": 91}, {"centro_lat": -90.5}, {"centro_lng": -181}, {"centro_lng": 180.1},
+                           {"centro_lat": "abc"}, {"centro_lat": True}, {"zoom": 0}, {"zoom": 20},
+                           {"nome": "x" * 61}, {"endereco": "x" * 201}, {"tipo": "planta"}):
+                self.assertEqual(self.j("POST", "/api/mapas", dict(base, **errado))[0], 400, errado)
+            self.assertEqual(self.j("POST", "/api/mapas", {"tipo": "osm", "nome": "Sem centro"})[0], 400)
+            codigo, r = self.j("POST", "/api/mapas", base)
+            self.assertEqual(codigo, 201, r)
+            geo_id = r["id"]
+            criados.append(geo_id)
+            codigo, r = self.j("POST", "/api/mapas?nome=Terreo", PNG_1PX, tipo="image/png")
+            self.assertEqual(codigo, 201, r)
+            planta_id = r["id"]
+            criados.append(planta_id)
+            self.assertEqual(self.req("GET", "/api/mapas/%d/imagem" % geo_id)[0], 404)
+
+            # Pontos: osm exige lat/lng validos; planta continua com x/y; mesmo IP nos dois
+            url = "/api/pontos/" + ip
+            self.assertEqual(self.j("PUT", url, {"mapa_id": geo_id, "x": 10, "y": 10})[0], 400)
+            self.assertEqual(self.j("PUT", url, {"mapa_id": geo_id, "lat": -91, "lng": 0})[0], 400)
+            self.assertEqual(self.j("PUT", url, {"mapa_id": geo_id, "lat": 0, "lng": 181})[0], 400)
+            self.assertEqual(self.j("PUT", url, {"mapa_id": geo_id, "lat": "x", "lng": 0})[0], 400)
+            self.assertEqual(self.j("PUT", url, {"mapa_id": geo_id, "lat": -8.2855, "lng": -34.9481})[0], 200)
+            self.assertEqual(self.j("PUT", url, {"mapa_id": planta_id, "x": 40, "y": 60})[0], 200)
+            self.assertEqual(self.j("PUT", url, {"mapa_id": planta_id, "lat": 1, "lng": 1})[0], 400)
+            mapas = {m["id"]: m for m in self.j("GET", "/api/mapas")[1]}
+            g = mapas[geo_id]
+            self.assertEqual((g["tipo"], g["nome"], g["centro_lat"], g["centro_lng"], g["zoom"], g["arquivo"], g["endereco"]),
+                             ("osm", "Reserva do Paiva", -8.2861218, -34.9487207, 16, "", "Cabo de Santo Agostinho - PE"))
+            self.assertEqual(g["pontos"], [{"ip": ip, "mapa_id": geo_id, "x": None, "y": None,
+                                            "lat": -8.2855, "lng": -34.9481}])
+            self.assertEqual(mapas[planta_id]["tipo"], "planta")
+            self.assertEqual(mapas[planta_id]["pontos"], [{"ip": ip, "mapa_id": planta_id, "x": 40.0, "y": 60.0,
+                                                           "lat": None, "lng": None}])
+
+            # "Salvar esta visao como padrao": centro/zoom so no mapa geografico
+            visao = {"centro_lat": -8.29, "centro_lng": -34.95, "zoom": 18}
+            self.assertEqual(self.j("PUT", "/api/mapas/%d" % geo_id, visao)[0], 200)
+            self.assertEqual(self.j("PUT", "/api/mapas/%d" % geo_id, {"zoom": 20})[0], 400)  # > MAPA_ZOOM_MAX
+            self.assertEqual(self.j("PUT", "/api/mapas/%d" % geo_id, {"centro_lat": 95})[0], 400)
+            self.assertEqual(self.j("PUT", "/api/mapas/%d" % planta_id, {"zoom": 10})[0], 400)
+            g = {m["id"]: m for m in self.j("GET", "/api/mapas")[1]}[geo_id]
+            self.assertEqual((g["centro_lat"], g["centro_lng"], g["zoom"]), (-8.29, -34.95, 18))
+
+            # KML para o Google Earth (XML valido, texto escapado, longitude primeiro)
+            codigo, corpo, cab = self.req("GET", "/api/export/pontos?formato=kml&mapa_id=%d" % geo_id)
+            self.assertEqual(codigo, 200, corpo[:200])
+            self.assertTrue(cab["Content-Type"].startswith("application/vnd.google-earth.kml+xml"))
+            self.assertIn("attachment", cab["Content-Disposition"])
+            self.assertIn("&lt;Portão&gt; &amp; &quot;Saída&quot;".encode("utf-8"), corpo)
+            self.assertNotIn("<Portão>".encode("utf-8"), corpo)
+            ns = {"k": "http://www.opengis.net/kml/2.2"}
+            marcas = ET.fromstring(corpo).findall(".//k:Placemark", ns)
+            self.assertEqual(len(marcas), 1)
+            self.assertEqual(marcas[0].find("k:name", ns).text, nome)
+            self.assertIn(ip, marcas[0].find("k:description", ns).text)
+            self.assertEqual(marcas[0].find("k:Point/k:coordinates", ns).text, "-34.9481000,-8.2855000,0")
+            codigo, dados = self.j("GET", "/api/export/pontos?formato=json")
+            self.assertEqual([(p["ip"], p["nome"], p["lat"], p["lng"]) for p in dados], [(ip, nome, -8.2855, -34.9481)])
+            codigo, corpo, _ = self.req("GET", "/api/export/pontos?formato=csv&mapa_id=%d" % geo_id)
+            self.assertTrue(corpo.decode("utf-8").startswith("mapa_id,mapa,ip,nome,tipo,status,lat,lng"))
+            self.assertEqual(self.j("GET", "/api/export/pontos?formato=kml&mapa_id=%d" % planta_id)[0], 400)
+            self.assertEqual(self.j("GET", "/api/export/pontos?formato=xls")[0], 400)
+            self.assertEqual(self.j("GET", "/api/export/pontos?mapa_id=99999")[0], 404)
+
+            # DELETE com mapa_id: so daquele mapa
+            self.assertEqual(self.j("DELETE", "%s?mapa_id=%d" % (url, geo_id))[0], 200)
+            mapas = {m["id"]: m for m in self.j("GET", "/api/mapas")[1]}
+            self.assertEqual((len(mapas[geo_id]["pontos"]), len(mapas[planta_id]["pontos"])), (0, 1))
+            # sem mapa_id: de todos (compativel com a versao anterior)
+            self.assertEqual(self.j("PUT", url, {"mapa_id": geo_id, "lat": 1, "lng": 1})[0], 200)
+            self.assertEqual(self.j("DELETE", url)[0], 200)
+            mapas = {m["id"]: m for m in self.j("GET", "/api/mapas")[1]}
+            self.assertEqual((mapas[geo_id]["pontos"], mapas[planta_id]["pontos"]), ([], []))
+        finally:
+            for mapa_id in criados:
+                self.j("DELETE", "/api/mapas/%d" % mapa_id)
+            self.j("DELETE", "/api/dispositivos/" + ip)
+        self.assertEqual(self.j("GET", "/api/mapas")[1], [])
+
+    def test_geocodificacao_user_agent_formato_e_cache(self):
+        antes = len(NominatimFalso.pedidos)
+        codigo, r = self.j("GET", "/api/geocodificar?q=Reserva%20do%20Paiva")
+        self.assertEqual(codigo, 200, r)
+        self.assertEqual(r, [{"nome": "Reserva do Paiva, Cabo de Santo Agostinho, PE, Brasil",
+                              "lat": -8.2861218, "lng": -34.9487207, "tipo": "suburb"}])
+        self.assertEqual(len(NominatimFalso.pedidos), antes + 1)
+        _, parametros, agente = NominatimFalso.pedidos[-1]
+        self.assertTrue(agente.startswith("MonitorRede/"), agente)
+        self.assertNotIn("Python-urllib", agente)
+        self.assertEqual((parametros["q"], parametros["format"], parametros["limit"], parametros["accept-language"]),
+                         ("reserva do paiva", "jsonv2", "5", "pt-BR"))
+        # Mesma consulta com outra caixa/espacos: vem do cache, nao chega ao servidor
+        codigo, r2 = self.j("GET", "/api/geocodificar?q=%20%20RESERVA%20do%20%20%20paiva%20")
+        self.assertEqual((codigo, r2), (200, r))
+        self.assertEqual(len(NominatimFalso.pedidos), antes + 1)
+        self.assertEqual(self.j("GET", "/api/geocodificar?q=ab")[0], 400)
+        self.assertEqual(self.j("GET", "/api/geocodificar?q=" + "x" * 201)[0], 400)
+        self.assertEqual(self.req("GET", "/api/geocodificar?q=Reserva", auth=False)[0], 401)
+
+    def test_geocodificacao_no_maximo_1_por_segundo(self):
+        antes = len(NominatimFalso.pedidos)
+        inicio = time.monotonic()
+        self.assertEqual(self.j("GET", "/api/geocodificar?q=rua%20um%20recife")[0], 200)
+        self.assertEqual(self.j("GET", "/api/geocodificar?q=rua%20dois%20recife")[0], 200)
+        self.assertGreaterEqual(time.monotonic() - inicio, 1.0)
+        # Trava global: duas consultas ao mesmo tempo (threads diferentes) tambem saem espacadas
+        threads = [threading.Thread(target=self.j, args=("GET", "/api/geocodificar?q=rua%%20%s%%20olinda" % n))
+                   for n in ("tres", "quatro")]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(10)
+        instantes = [p[0] for p in NominatimFalso.pedidos[antes:]]
+        self.assertEqual(len(instantes), 4)
+        for anterior, seguinte in zip(instantes, instantes[1:]):
+            self.assertGreaterEqual(seguinte - anterior, 1.0)
+
+    def test_geocodificacao_desativada(self):
+        antes = len(NominatimFalso.pedidos)
+        self.api.CFG.nominatim_ativo = False
+        try:
+            codigo, r = self.j("GET", "/api/geocodificar?q=qualquer%20lugar")
+            config = self.j("GET", "/api/config")[1]
+        finally:
+            self.api.CFG.nominatim_ativo = True
+        self.assertEqual(codigo, 503)
+        self.assertIn("NOMINATIM_ATIVO=0", r["erro"])
+        self.assertFalse(config["nominatim_ativo"])
+        self.assertEqual(len(NominatimFalso.pedidos), antes)
+
+    def test_cabecalhos_e_leaflet_local(self):
+        codigo, html, cab = self.req("GET", "/")
+        self.assertEqual(cab["Referrer-Policy"], "strict-origin-when-cross-origin")
+        csp = cab["Content-Security-Policy"]
+        img_src = [d.strip() for d in csp.split(";") if d.strip().startswith("img-src")][0]
+        self.assertIn("https://tile.openstreetmap.org", img_src)
+        self.assertIn("script-src 'self';", csp)
+        self.assertIn("style-src 'self' 'unsafe-inline'", csp)
+        self.assertIn(b"/vendor/leaflet/leaflet.js", html)
+        self.assertNotIn(b"unpkg", html)
+        codigo, js, _ = self.req("GET", "/vendor/leaflet/leaflet.js")
+        self.assertEqual(codigo, 200)
+        self.assertIn(b"Leaflet 1.9.4", js[:200])
+        self.assertEqual(self.req("GET", "/vendor/leaflet/images/layers.png")[0], 200)
+        config = self.j("GET", "/api/config")[1]
+        self.assertEqual((config["mapa_zoom_max"], config["mapa_centro_padrao"], config["nominatim_ativo"]),
+                         (19, None, True))
+        self.assertIn("OpenStreetMap", config["mapa_tile_atribuicao"])
+        self.assertNotIn("nominatim_url", config)
+
+    def test_snapshot_digest_hikvision(self):
+        codigo, corpo, cab = self.req("GET", "/api/camera/127.0.0.1/snapshot")
+        self.assertEqual(codigo, 200, corpo[:200])
+        self.assertEqual(cab["Content-Type"], "image/jpeg")
+        self.assertEqual(corpo, JPEG_FAKE)
+        # cache de 1 s: segunda chamada nao vai a camera
+        antes = CameraFalsa.chamadas
+        self.req("GET", "/api/camera/127.0.0.1/snapshot")
+        self.assertEqual(CameraFalsa.chamadas, antes)
+
+    def test_snapshot_senha_errada_por_dispositivo(self):
+        self.j("POST", "/api/dispositivos", {"ip": "127.0.0.2", "tipo": "camera",
+                                             "camera_usuario": "visor", "camera_senha": "errada",
+                                             "snapshot_url": self.api.CFG.snapshot_url_padrao.replace("{ip}", "127.0.0.1")})
+        codigo, r = self.j("GET", "/api/camera/127.0.0.2/snapshot")
+        self.assertEqual(codigo, 502)
+        self.assertIn("401", r["erro"])
+        self.assertEqual(self.j("GET", "/api/camera/10.1.1.1/snapshot")[0], 404)
+
+    def test_bloqueio_forca_bruta(self):
+        controle = self.api.ControleLogin()
+        for _ in range(controle.MAX_FALHAS - 1):
+            self.assertFalse(controle.falhou("1.2.3.4"))
+        self.assertTrue(controle.falhou("1.2.3.4"))
+        self.assertTrue(controle.bloqueado("1.2.3.4"))
+        self.assertFalse(controle.bloqueado("5.6.7.8"))
+
+    def test_metricas_e_config(self):
+        codigo, m = self.j("GET", "/api/metricas")
+        self.assertEqual(codigo, 200)
+        self.assertIn("cpu", m)
+        self.assertEqual(self.j("GET", "/api/config")[1]["limite_latencia"], 200.0)
+
+
+if __name__ == "__main__":
+    unittest.main()

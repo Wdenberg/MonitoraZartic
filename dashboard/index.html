@@ -1,0 +1,300 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="theme-color" content="#0f172a">
+  <title>Monitor de Rede</title>
+  <!-- Leaflet 1.9.4 servido localmente (sem CDN): dashboard/vendor/leaflet/ -->
+  <link rel="stylesheet" href="/vendor/leaflet/leaflet.css?v=1.9.4">
+  <link rel="stylesheet" href="/style.css?v=4">
+  <script src="/vendor/leaflet/leaflet.js?v=1.9.4" defer></script>
+  <script src="/app.js?v=4" defer></script>
+</head>
+<body>
+
+  <header class="cabecalho">
+    <div class="cabecalho-inner">
+      <div class="titulo-grupo">
+        <h1>🌐 Monitor de Rede</h1>
+        <p class="subtitulo" id="info-servidor">Redes <span id="redes-monitoradas">...</span> &middot; servidor <span id="hostname-servidor">Carregando...</span> <span id="ip-servidor"></span></p>
+      </div>
+      <div id="status-servidor" class="status-servidor">
+        <span class="ponto"></span>
+        <span id="status-texto">Conectando...</span>
+      </div>
+      <button type="button" id="btn-tema" class="btn-tema" title="Alternar tema claro/escuro">🌙</button>
+    </div>
+  </header>
+
+  <main class="container">
+
+    <section class="secao">
+      <div class="secao-cabecalho">
+        <h2>📊 Uso do servidor</h2>
+        <span id="ultima-atualizacao" class="atualizacao">Aguardando dados...</span>
+      </div>
+      <div class="cards">
+        <article class="card">
+          <div class="card-topo"><span class="card-icone cpu">🧠</span><span class="card-titulo">CPU</span></div>
+          <div id="cpu-valor" class="card-valor">--%</div>
+          <div class="barra"><div id="cpu-barra" class="barra-preenchimento"></div></div>
+          <p id="cpu-detalhe" class="card-detalhe">Carregando...</p>
+          <div class="badge-status" id="badge-cpu">Normal</div>
+        </article>
+        <article class="card">
+          <div class="card-topo"><span class="card-icone memoria">💾</span><span class="card-titulo">Memória</span></div>
+          <div id="memoria-valor" class="card-valor">--%</div>
+          <div class="barra"><div id="memoria-barra" class="barra-preenchimento"></div></div>
+          <p id="memoria-detalhe" class="card-detalhe">Carregando...</p>
+          <div class="badge-status" id="badge-memoria">Normal</div>
+        </article>
+        <article class="card">
+          <div class="card-topo"><span class="card-icone disco">🗄️</span><span class="card-titulo">Armazenamento</span></div>
+          <div id="armazenamento-valor" class="card-valor">--%</div>
+          <div class="badge-status" id="badge-armazenamento">Normal</div>
+        </article>
+      </div>
+    </section>
+
+    <!-- ================= MAPA ================= -->
+    <section class="secao" id="secao-mapa">
+      <div class="secao-cabecalho">
+        <h2>🗺️ Mapa</h2>
+        <span class="atualizacao" id="mapa-resumo"></span>
+      </div>
+      <div class="mapa-barra">
+        <select id="select-mapa" aria-label="Mapa"></select>
+        <button type="button" class="filtro-btn" id="btn-mapa-editar">✏️ Editar posições</button>
+        <div class="menu-novo">
+          <button type="button" class="filtro-btn" id="btn-mapa-nova" aria-haspopup="true" aria-expanded="false" aria-controls="menu-novo-mapa">➕ Novo mapa ▾</button>
+          <div id="menu-novo-mapa" class="menu-novo-lista" role="menu" hidden>
+            <button type="button" role="menuitem" data-novo="planta">🖼️ Nova planta (imagem)</button>
+            <button type="button" role="menuitem" data-novo="osm">🌍 Novo mapa geográfico</button>
+          </div>
+        </div>
+        <button type="button" class="filtro-btn" id="btn-mapa-renomear">Renomear</button>
+        <button type="button" class="filtro-btn perigo" id="btn-mapa-excluir">Excluir mapa</button>
+        <span id="mapa-geo-acoes" class="mapa-geo-acoes" hidden>
+          <button type="button" class="filtro-btn" id="btn-geo-enquadrar" title="Ajusta o zoom para mostrar todos os pontos deste mapa">🎯 Enquadrar pontos</button>
+          <button type="button" class="filtro-btn" id="btn-geo-salvar-visao" title="O mapa passa a abrir com este centro e zoom">📌 Salvar esta visão como padrão</button>
+          <a class="filtro-btn" id="link-exportar-kml" href="/api/export/pontos?formato=kml" download title="Abre no Google Earth">⬇️ Exportar KML</a>
+        </span>
+        <input type="file" id="arquivo-planta" accept="image/png,image/jpeg,image/webp" hidden>
+        <div class="mapa-legenda">
+          <span><i class="leg online"></i>Online</span>
+          <span><i class="leg instavel"></i>Instável</span>
+          <span><i class="leg offline"></i>Offline</span>
+          <span><i class="leg bloqueado"></i>Bloqueado</span>
+        </div>
+      </div>
+      <div class="mapa-area">
+        <div id="mapa-vazio" class="mapa-vazio">
+          <p>Nenhum mapa cadastrado.</p>
+          <p class="dica">Envie a <b>planta</b> do local (PNG, JPG ou WEBP, até 15 MB) ou crie um
+            <b>mapa geográfico</b> (OpenStreetMap) a partir do endereço ou de um link do Google Maps.
+            Depois clique em <b>Editar posições</b> para colocar câmeras e equipamentos nos pontos certos.</p>
+          <button type="button" class="btn btn-primary" id="btn-mapa-nova-2">🖼️ Enviar planta</button>
+          <button type="button" class="btn btn-secundario" id="btn-mapa-geo-2">🌍 Criar mapa geográfico</button>
+        </div>
+        <div id="mapa-palco" class="mapa-palco" hidden>
+          <img id="mapa-imagem" alt="Planta" draggable="false">
+          <div id="mapa-pontos" class="mapa-pontos"></div>
+        </div>
+        <div id="mapa-geo" class="mapa-geo" hidden></div>
+        <aside id="mapa-painel" class="mapa-painel" hidden>
+          <h3>Modo edição</h3>
+          <p class="dica" id="mapa-dica">1. Escolha um dispositivo abaixo.<br>2. Clique na planta onde ele fica.<br>
+            Arraste um ponto para mover. Clique num ponto para tirá-lo do mapa.</p>
+          <input type="text" id="mapa-busca" placeholder="Buscar dispositivo...">
+          <label class="mapa-filtro-cam"><input type="checkbox" id="mapa-so-cameras"> Só câmeras/NVR</label>
+          <ul id="mapa-lista" class="mapa-lista"></ul>
+        </aside>
+      </div>
+    </section>
+
+    <section class="secao">
+      <div class="secao-cabecalho">
+        <h2>💻 Dispositivos na rede</h2>
+        <button type="button" class="filtro-btn" id="btn-adicionar">➕ Adicionar dispositivo</button>
+      </div>
+      <div class="filtros-dispositivos">
+        <div class="filtros-botoes">
+          <button type="button" class="filtro-btn ativo" data-filtro="todos">Todos</button>
+          <button type="button" class="filtro-btn" data-filtro="online">Online</button>
+          <button type="button" class="filtro-btn" data-filtro="instaveis">Instáveis</button>
+          <button type="button" class="filtro-btn" data-filtro="offline">Offline</button>
+          <button type="button" class="filtro-btn" data-filtro="cameras">Câmeras</button>
+          <button type="button" class="filtro-btn" data-filtro="bloqueados">Bloqueados</button>
+        </div>
+        <div class="contadores">
+          <span class="contador total">Total: <strong id="total-disp">0</strong></span>
+          <span class="contador online">Online: <strong id="online-disp">0</strong></span>
+          <span class="contador offline">Offline: <strong id="offline-disp">0</strong></span>
+          <span class="contador instavel">Instáveis: <strong id="instaveis-disp">0</strong></span>
+          <span class="contador bloqueado">Bloqueados: <strong id="bloqueados-disp">0</strong></span>
+        </div>
+        <input type="text" id="busca-dispositivo" placeholder="Buscar IP, MAC ou Nome...">
+      </div>
+      <div class="tabela-container">
+        <table id="tabela-dispositivos">
+          <thead>
+            <tr><th>IP</th><th>MAC</th><th>Nome</th><th>Tipo</th><th>Status</th><th>Latência</th><th>Último visto</th><th>Ações</th></tr>
+          </thead>
+          <tbody id="corpo-dispositivos">
+            <tr><td colspan="8" class="vazio">Carregando dispositivos...</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="secao" id="secao-discos">
+      <div class="secao-cabecalho">
+        <h2>💾 Saúde dos Discos (S.M.A.R.T.)</h2>
+        <span id="discos-atualizacao" class="atualizacao">Aguardando dados...</span>
+      </div>
+      <div class="tabela-container">
+        <table id="tabela-discos">
+          <thead><tr><th>Dispositivo</th><th>Modelo</th><th>Status</th><th>Temp</th><th>Desgaste</th></tr></thead>
+          <tbody id="corpo-discos"><tr><td colspan="5" class="vazio">Aguardando dados S.M.A.R.T...</td></tr></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="secao" id="secao-latencia">
+      <div class="secao-cabecalho"><h2>📈 Latência por dispositivo</h2></div>
+      <div class="latencia-controles">
+        <select id="select-latencia-ip"><option value="">Selecionar dispositivo...</option></select>
+        <button type="button" class="filtro-btn" data-horas="1">1h</button>
+        <button type="button" class="filtro-btn" data-horas="6">6h</button>
+        <button type="button" class="filtro-btn ativo" data-horas="24">24h</button>
+      </div>
+      <div class="grafico-latencia" id="grafico-container"></div>
+      <div id="latencia-stats" class="latencia-stats">Selecione um dispositivo para ver o histórico.</div>
+      <div class="tabela-container">
+        <table id="tabela-historico-latencia">
+          <thead><tr><th>Horário</th><th>IP</th><th>Status</th><th>Latência</th></tr></thead>
+          <tbody id="corpo-historico-latencia"><tr><td colspan="4" class="vazio">Sem dados de latência no período.</td></tr></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="secao">
+      <div class="secao-cabecalho">
+        <h2>📜 Eventos recentes</h2>
+        <span class="atualizacao"><strong id="eventos-count">0</strong> eventos</span>
+      </div>
+      <ul id="lista-eventos" class="eventos"><li class="vazio">Carregando eventos...</li></ul>
+    </section>
+
+  </main>
+
+  <footer class="rodape">Monitor de Rede &middot; atualização automática a cada 5 segundos</footer>
+
+  <div id="toast" role="status"></div>
+
+  <!-- Modal de edicao / criacao de dispositivo -->
+  <div id="modal-editar" class="modal">
+    <div class="modal-conteudo">
+      <div class="modal-cabecalho">
+        <h3 id="modal-titulo">Editar Dispositivo</h3>
+        <button type="button" class="modal-fechar" data-fechar="modal-editar" aria-label="Fechar">&times;</button>
+      </div>
+      <div class="modal-corpo">
+        <form id="form-editar-dispositivo" autocomplete="off">
+          <div class="campo-form"><label for="edit-ip">IP</label><input type="text" id="edit-ip" placeholder="192.168.1.50"></div>
+          <div class="campo-form"><label for="edit-nome">Nome</label><input type="text" id="edit-nome" maxlength="64" placeholder="Câmera Portaria"></div>
+          <div class="campo-grade">
+            <div class="campo-form"><label for="edit-tipo">Tipo</label><select id="edit-tipo"></select></div>
+            <div class="campo-form"><label for="edit-mac">MAC</label><input type="text" id="edit-mac" placeholder="AA:BB:CC:DD:EE:FF"></div>
+          </div>
+          <div class="campo-grade">
+            <div class="campo-form"><label for="edit-portas">Portas TCP a testar</label><input type="text" id="edit-portas" placeholder="554,80"></div>
+            <div class="campo-form"><label for="edit-limite">Limite de latência (ms)</label><input type="text" id="edit-limite" placeholder="padrão do sistema"></div>
+          </div>
+          <fieldset id="grupo-camera" class="grupo-camera">
+            <legend>📷 Snapshot da câmera</legend>
+            <div class="campo-form"><label for="edit-snapshot">URL do snapshot (opcional)</label>
+              <input type="text" id="edit-snapshot" placeholder="padrão Hikvision: http://{ip}/ISAPI/Streaming/channels/101/picture"></div>
+            <div class="campo-grade">
+              <div class="campo-form"><label for="edit-cam-usuario">Usuário (opcional)</label><input type="text" id="edit-cam-usuario" placeholder="usa o do .env"></div>
+              <div class="campo-form"><label for="edit-cam-senha">Senha</label><input type="password" id="edit-cam-senha" placeholder="deixe vazio para manter" autocomplete="new-password"></div>
+            </div>
+            <div class="campo-form checkbox"><input type="checkbox" id="edit-limpar-senha"><label for="edit-limpar-senha">Apagar usuário e senha próprios</label></div>
+          </fieldset>
+          <div class="campo-form checkbox"><input type="checkbox" id="edit-silenciado"><label for="edit-silenciado">Silenciar notificações (continua monitorando)</label></div>
+          <div class="campo-form checkbox"><input type="checkbox" id="edit-manual"><label for="edit-manual">Dispositivo adicionado manualmente</label></div>
+          <div class="campo-form checkbox"><input type="checkbox" id="edit-bloqueado"><label for="edit-bloqueado">Bloquear (não monitorar este dispositivo)</label></div>
+        </form>
+      </div>
+      <div class="modal-rodape">
+        <button type="button" class="btn btn-perigo" id="modal-excluir">Excluir</button>
+        <span class="espaco"></span>
+        <button type="button" class="btn btn-secundario" data-fechar="modal-editar">Cancelar</button>
+        <button type="button" class="btn btn-primary" id="modal-salvar">Salvar</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: novo mapa geografico (OpenStreetMap) -->
+  <div id="modal-geo" class="modal">
+    <div class="modal-conteudo modal-largo">
+      <div class="modal-cabecalho">
+        <h3>🌍 Novo mapa geográfico</h3>
+        <button type="button" class="modal-fechar" data-fechar="modal-geo" aria-label="Fechar">&times;</button>
+      </div>
+      <div class="modal-corpo">
+        <div class="campo-form"><label for="geo-nome">Nome do mapa</label>
+          <input type="text" id="geo-nome" maxlength="60" placeholder="Reserva do Paiva" autocomplete="off"></div>
+        <div class="campo-form" id="geo-grupo-busca">
+          <label for="geo-busca">Buscar endereço (OpenStreetMap)</label>
+          <div class="linha-busca">
+            <input type="text" id="geo-busca" maxlength="200" placeholder="Rua, bairro, cidade..." autocomplete="off">
+            <button type="button" class="btn btn-secundario" id="geo-buscar">Buscar</button>
+          </div>
+          <ul id="geo-resultados" class="geo-resultados"></ul>
+        </div>
+        <div class="campo-form">
+          <label for="geo-link">Colar link do Google Maps ou coordenadas</label>
+          <input type="text" id="geo-link" autocomplete="off"
+                 placeholder="https://www.google.com/maps/.../@-8.2861218,-34.9487207,17z  ou  -8.2861218, -34.9487207">
+          <small id="geo-link-msg" class="dica-campo"></small>
+        </div>
+        <div id="geo-minimapa" class="geo-minimapa" aria-label="Ajuste o centro e o zoom do mapa"></div>
+        <small id="geo-centro" class="dica-campo"></small>
+        <div class="campo-form geo-endereco"><label for="geo-endereco">Endereço (opcional)</label>
+          <input type="text" id="geo-endereco" maxlength="200" autocomplete="off"></div>
+      </div>
+      <div class="modal-rodape">
+        <span class="espaco"></span>
+        <button type="button" class="btn btn-secundario" data-fechar="modal-geo">Cancelar</button>
+        <button type="button" class="btn btn-primary" id="geo-salvar">Salvar</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal de detalhes / snapshot -->
+  <div id="modal-camera" class="modal">
+    <div class="modal-conteudo modal-largo">
+      <div class="modal-cabecalho">
+        <h3 id="camera-titulo">Dispositivo</h3>
+        <button type="button" class="modal-fechar" data-fechar="modal-camera" aria-label="Fechar">&times;</button>
+      </div>
+      <div class="modal-corpo">
+        <div id="camera-info" class="camera-info"></div>
+        <div id="camera-quadro" class="camera-quadro" hidden>
+          <img id="camera-imagem" alt="Snapshot da câmera">
+          <div id="camera-msg" class="camera-msg">Carregando imagem...</div>
+        </div>
+      </div>
+      <div class="modal-rodape">
+        <a id="camera-web" class="btn btn-secundario" target="_blank" rel="noopener noreferrer">Abrir interface web ↗</a>
+        <span class="espaco"></span>
+        <button type="button" class="btn btn-secundario" id="camera-pausar" hidden>⏸ Pausar</button>
+        <button type="button" class="btn btn-secundario" id="camera-editar">Editar</button>
+      </div>
+    </div>
+  </div>
+
+</body>
+</html>
