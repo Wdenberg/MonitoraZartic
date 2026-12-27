@@ -14,16 +14,33 @@ from . import plataforma
 MENOR_PREFIXO = 22   # rede maior que isso: varre so o /24 do servidor
 
 
-def detectar_rede(interface=plataforma.interface_principal):
-    """{REDES, GATEWAY, SERVIDOR} pela rota padrao, ou {} se nao der para saber."""
-    achado = interface()
-    if not achado:
-        return {}
-    ip, prefixo, gateway = achado
+def rede_monitorada(ip, prefixo):
+    """A rede a varrer para um IP deste computador: a dele, ou so o /24 se for maior que /22."""
     rede = ipaddress.ip_interface("%s/%s" % (ip, prefixo)).network
     if rede.prefixlen < MENOR_PREFIXO:
         rede = ipaddress.ip_network("%s/24" % ip, strict=False)
-    return {"REDES": str(rede), "GATEWAY": gateway, "SERVIDOR": ip}
+    return str(rede)
+
+
+def detectar_rede(enderecos=plataforma.enderecos_locais):
+    """{REDES, GATEWAY, SERVIDOR, DISPOSITIVOS_CONHECIDOS} pela placa da rota padrao, ou {}.
+
+    A placa pode ter mais de um IP (ex.: 192.168.1.200/24 e 172.20.20.1/24): todas as
+    redes dela entram em REDES. Placas virtuais (WSL, Hyper-V, VPN) ficam de fora;
+    o painel mostra todas para escolher.
+    """
+    da_placa = [e for e in enderecos() if e["principal"]]
+    base = next((e for e in da_placa if e["gateway"]), None)
+    if not base:
+        return {}
+    redes, conhecidos = [], ["%s=Roteador" % base["gateway"]]
+    for endereco in da_placa:
+        rede = rede_monitorada(endereco["ip"], endereco["prefixo"])
+        if rede not in redes:
+            redes.append(rede)
+        conhecidos.append("%s=Servidor" % endereco["ip"])   # os outros IPs sao este mesmo computador
+    return {"REDES": ",".join(redes), "GATEWAY": base["gateway"], "SERVIDOR": base["ip"],
+            "DISPOSITIVOS_CONHECIDOS": ",".join(conhecidos)}
 
 
 def aplicar(texto, valores):
@@ -42,9 +59,7 @@ def gerar(modelo, pasta_dados, senha=None):
     rede = detectar_rede()
     valores = {"BASE_DIR": pasta_dados, "DASH_PASS": senha or secrets.token_urlsafe(15),
                "PARTICOES": ",".join(plataforma.particoes_padrao())}
-    valores.update(rede)
-    if rede:   # os nomes de exemplo do modelo sao de outra rede
-        valores["DISPOSITIVOS_CONHECIDOS"] = "%s=Roteador,%s=Servidor" % (rede["GATEWAY"], rede["SERVIDOR"])
+    valores.update(rede)   # sem rede detectada ficam os exemplos do modelo
     return aplicar(texto, valores)
 
 

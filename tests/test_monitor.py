@@ -602,6 +602,49 @@ class TestePlataforma(unittest.TestCase):
         self.assertGreater(plataforma.uso_disco(plataforma.particoes_padrao()[0])[0], 0)
         self.assertIsInstance(plataforma.listar_discos(), list)
 
+    def test_enderecos_e_unidades_deste_computador(self):
+        # direto, sem o try de enderecos_locais: um erro na leitura das placas aparece aqui
+        placas = plataforma._adaptadores_windows() if plataforma.WINDOWS else plataforma._adaptadores_linux()
+        self.assertTrue(all(p["nome"] for p in placas))
+        enderecos = plataforma.enderecos_locais()
+        self.assertTrue(enderecos, "nenhum IPv4 encontrado neste computador")
+        for e in enderecos:
+            self.assertEqual(set(e), {"ip", "prefixo", "rede", "adaptador", "gateway", "principal"})
+            self.assertFalse(e["ip"].startswith(("127.", "169.254.")))
+        unidades = plataforma.unidades_disco()
+        self.assertTrue(all(total > 0 for _, total in unidades))
+        if plataforma.WINDOWS:   # o disco do sistema sempre aparece
+            self.assertIn(plataforma.particoes_padrao()[0].upper(), [u for u, _ in unidades])
+
+    def test_varios_ips_na_mesma_placa(self):
+        placas = [
+            {"nome": "vEthernet (WSL)", "ips": [("172.25.48.1", "255.255.240.0")], "gateways": [], "principal": False},
+            {"nome": "Ethernet", "gateways": ["192.168.1.1"], "principal": True,
+             "ips": [("172.20.20.1", "255.255.255.0"), ("192.168.1.200", "24"), ("169.254.3.4", "16")]},
+            {"nome": "Loopback", "ips": [("127.0.0.1", "8")], "gateways": []},
+            {"nome": "Desligada", "ips": [("0.0.0.0", "0.0.0.0")], "gateways": []},
+        ]
+        enderecos = plataforma.montar_enderecos(placas)
+        self.assertEqual([(e["ip"], e["prefixo"], e["gateway"], e["principal"]) for e in enderecos], [
+            ("192.168.1.200", 24, "192.168.1.1", True),     # placa principal primeiro, a rede do gateway antes
+            ("172.20.20.1", 24, "", True),
+            ("172.25.48.1", 20, "", False)])
+        self.assertEqual(enderecos[1]["rede"], "172.20.20.0/24")
+        self.assertEqual(enderecos[1]["adaptador"], "Ethernet")
+        # sem a rota padrao, vale a primeira placa que tem gateway
+        for placa in placas:
+            placa["principal"] = False
+        self.assertEqual([e["ip"] for e in plataforma.montar_enderecos(placas) if e["principal"]],
+                         ["192.168.1.200", "172.20.20.1"])
+
+    def test_montagens_do_linux(self):
+        texto = ("sysfs /sys sysfs rw 0 0\n/dev/sda2 / ext4 rw 0 0\n/dev/sda1 /boot/efi vfat rw 0 0\n"
+                 "/dev/loop3 /snap/core/1 squashfs ro 0 0\n/dev/sdb1 /mnt/Storage1 xfs rw 0 0\n"
+                 "/dev/sdc1 /mnt/Meus\\040Dados ntfs3 rw 0 0\ntmpfs /run tmpfs rw 0 0\n"
+                 "/dev/sda2 /var/lib/docker/overlay ext4 rw 0 0\n/dev/sdb1 /mnt/Storage1 xfs rw 0 0\n"
+                 "/dev/sda2 /home ext4 rw 0 0\n")
+        self.assertEqual(plataforma.interpretar_montagens(texto), ["/", "/mnt/Storage1", "/mnt/Meus Dados"])
+
     def test_tabela_arp_do_windows(self):
         def linha(ip, mac, tipo, tamanho=6):
             return struct.pack("<LL8s4sL", 7, tamanho, bytes.fromhex(mac), socket.inet_aton(ip), tipo)
@@ -639,16 +682,48 @@ class TestePlataforma(unittest.TestCase):
 
 # ---------------------------------------------------------------------------
 class TestePrimeiraConfig(unittest.TestCase):
-    def _detectar(self, ip, prefixo, gateway):
-        return primeira_config.detectar_rede(lambda: plataforma.escolher_endereco([(ip, prefixo)], gateway))
+    def _detectar(self, ips, gateway, outras=()):
+        placas = [{"nome": "Ethernet", "ips": ips, "gateways": [gateway], "principal": True}]
+        placas += [{"nome": "Virtual", "ips": list(outras), "gateways": []}]
+        return primeira_config.detectar_rede(lambda: plataforma.montar_enderecos(placas))
 
     def test_detecta_rede(self):
-        self.assertEqual(self._detectar("192.168.7.3", "24", "192.168.7.1"),
-                         {"REDES": "192.168.7.0/24", "GATEWAY": "192.168.7.1", "SERVIDOR": "192.168.7.3"})
-        self.assertEqual(self._detectar("192.168.7.3", "255.255.255.0", "192.168.7.1")["REDES"], "192.168.7.0/24")
-        self.assertEqual(self._detectar("10.1.2.3", "8", "10.0.0.1")["REDES"], "10.1.2.0/24")
-        self.assertEqual(self._detectar("10.1.2.3", "24", "192.168.0.1"), {})
-        self.assertEqual(primeira_config.detectar_rede(lambda: None), {})
+        self.assertEqual(self._detectar([("192.168.7.3", "24")], "192.168.7.1"),
+                         {"REDES": "192.168.7.0/24", "GATEWAY": "192.168.7.1", "SERVIDOR": "192.168.7.3",
+                          "DISPOSITIVOS_CONHECIDOS": "192.168.7.1=Roteador,192.168.7.3=Servidor"})
+        self.assertEqual(self._detectar([("192.168.7.3", "255.255.255.0")], "192.168.7.1")["REDES"], "192.168.7.0/24")
+        self.assertEqual(self._detectar([("10.1.2.3", "8")], "10.0.0.1")["REDES"], "10.1.2.0/24")
+        self.assertEqual(self._detectar([("10.1.2.3", "24")], "192.168.0.1"), {})
+        self.assertEqual(primeira_config.detectar_rede(lambda: []), {})
+
+    def test_detecta_todas_as_redes_da_placa(self):
+        # 192.168.1.200 e 172.20.20.1 na mesma placa; a placa virtual do WSL fica de fora
+        achado = self._detectar([("172.20.20.1", "255.255.255.0"), ("192.168.1.200", "255.255.255.0")],
+                                "192.168.1.1", outras=[("172.25.48.1", "20")])
+        self.assertEqual(achado, {
+            "REDES": "192.168.1.0/24,172.20.20.0/24", "GATEWAY": "192.168.1.1", "SERVIDOR": "192.168.1.200",
+            "DISPOSITIVOS_CONHECIDOS": "192.168.1.1=Roteador,192.168.1.200=Servidor,172.20.20.1=Servidor"})
+        cfg = mconfig.Config()
+        cfg.redes = achado["REDES"].split(",")
+        ips = cfg.ips_monitorados()
+        self.assertEqual((len(ips), ips[0], ips[-1]), (508, "192.168.1.1", "172.20.20.254"))
+
+    def test_opcoes_do_painel(self):
+        enderecos = [{"ip": "192.168.1.200", "prefixo": 24, "adaptador": "Ethernet", "principal": True},
+                     {"ip": "192.168.1.201", "prefixo": 24, "adaptador": "Ethernet", "principal": True},
+                     {"ip": "172.20.20.1", "prefixo": 24, "adaptador": "Ethernet", "principal": True},
+                     {"ip": "10.9.8.7", "prefixo": 8, "adaptador": "VPN", "principal": False}]
+        unidades = [("%s:\\" % letra, 10 ** 12) for letra in "CDEFGHIJ"]   # mais de 5 unidades
+        opcoes = ajustes.opcoes(lambda: enderecos, lambda: unidades)
+        self.assertEqual([r["valor"] for r in opcoes["REDES"]], ["192.168.1.0/24", "172.20.20.0/24", "10.9.8.0/24"])
+        self.assertEqual(opcoes["REDES"][1], {"valor": "172.20.20.0/24", "ip": "172.20.20.1",
+                                              "adaptador": "Ethernet", "principal": True})
+        self.assertEqual(len(opcoes["PARTICOES"]), 8)
+        self.assertEqual(ajustes.validar({"PARTICOES": ",".join(u for u, _ in unidades)})["PARTICOES"],
+                         "C:\\,D:\\,E:\\,F:\\,G:\\,H:\\,I:\\,J:\\")
+        cfg = mconfig.Config()
+        cfg.aplicar({"PARTICOES": "C:\\,D:\\,E:\\,F:\\,G:\\,H:\\,I:\\,J:\\"}, "teste")
+        self.assertEqual(len(cfg.particoes), 8)
 
     def test_config_gerada_e_lida_de_volta(self):
         limpar_env()
@@ -1097,6 +1172,9 @@ class TesteApi(unittest.TestCase):
         self.assertEqual(codigo, 200)
         self.assertNotIn(b"senha-de-teste-123", corpo)
         self.assertNotIn(b"cam123", corpo)
+        opcoes = json.loads(corpo)["opcoes"]   # redes e unidades deste computador, para marcar
+        self.assertIsInstance(opcoes["REDES"], list)
+        self.assertIsInstance(opcoes["PARTICOES"], list)
         codigo, corpo, _ = self.req("PUT", rota, {"valores": {"INTERVALO": "30", "MAPA_TILE_URL":
                                                               "https://mapas.exemplo.com/{z}/{x}/{y}.png"}})
         self.assertEqual((codigo, json.loads(corpo)["reiniciar"]), (200, False))

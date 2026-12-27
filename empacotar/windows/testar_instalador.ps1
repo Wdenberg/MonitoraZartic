@@ -40,6 +40,11 @@ $senha = $linha.Matches[0].Groups[1].Value
 $auth = "Basic " + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("admin:$senha"))
 Conferir "painel responde" ((Pedir "/").StatusCode -eq 200)
 Conferir "metricas" ((Pedir "/api/metricas").Content -match '"total"')
+# O servico do painel roda com conta limitada: precisa enxergar as placas e as unidades
+$opcoes = ((Pedir "/api/configuracoes").Content | ConvertFrom-Json).opcoes
+Write-Host ("redes: " + (@($opcoes.REDES.valor) -join ", ") + " | unidades: " + (@($opcoes.PARTICOES.valor) -join ", "))
+Conferir "lista as redes do computador" (@($opcoes.REDES).Count -ge 1)
+Conferir "lista as unidades do computador" (@($opcoes.PARTICOES.valor) -contains "$env:SystemDrive\")
 Conferir "salva ajustes" ((Pedir "/api/configuracoes" "PUT" '{"valores":{"INTERVALO":"77"}}').StatusCode -eq 200)
 Start-Sleep 8
 Conferir "agente aplicou o ajuste" ((Get-Content "$pasta\dados\ajustes.json" -Raw) -match "77" -and

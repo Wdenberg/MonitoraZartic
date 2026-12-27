@@ -106,6 +106,8 @@ dois serviços sobem e o painel abre em `http://localhost:8081` (usuário `admin
 - **Serviços:** `MonitorRedeAgente` (conta do sistema) e `MonitorRedePainel` (conta limitada, só grava em `dados`).
 - **Comandos** (terminal como administrador, na pasta do programa): `MonitorRede.exe consultar`, `exportar`, `reiniciar`, `parar`, `iniciar`.
 - **Firewall:** libera o painel só para redes privadas e Tailscale.
+- **Vários IPs na mesma placa** (ex.: `192.168.1.200/24` e `172.20.20.1/24`): na instalação, todas as redes da placa principal entram em `REDES`. Depois, em ⚙️ → Rede, as redes de todas as placas aparecem para marcar.
+- **Unidades de disco:** em ⚙️ → Discos e armazenamento, marque quantas unidades quiser (C:, D:, E:...) para o card de armazenamento.
 - **Saúde dos discos:** instale o [smartmontools](https://www.smartmontools.org/) na pasta padrão; sem ele, o resto funciona.
 - **Atualizar:** execute o instalador novo. **Remover:** pelo Windows; a pasta em `ProgramData` fica (apague-a para remover tudo).
 - **Aviso do SmartScreen:** o instalador não é assinado; clique em "Mais informações" → "Executar assim mesmo".
@@ -117,7 +119,7 @@ push; baixe em *Actions → execução → Artifacts*. À mão, num Windows com 
 ```bat
 pip install pyinstaller
 pyinstaller --noconfirm empacotar/windows/MonitorRede.spec
-iscc /DVersao=2.4.0 empacotar\windows\instalador.iss
+iscc /DVersao=2.5.0 empacotar\windows\instalador.iss
 ```
 
 ## 🔄 Vindo da instalação manual em `/opt`
@@ -155,7 +157,7 @@ Todos os scripts leem a mesma configuração (`monitor/config.py`). Lista comple
 | `DASH_USER` / `DASH_PASS` | `admin` / — | Login do dashboard. **`DASH_PASS` é obrigatória** (mín. 8 caracteres; a senha de exemplo é recusada) |
 | `HOST_BIND` / `PORTA` | `0.0.0.0` / `8081` | Interface e porta da API |
 | `PROXY_CONFIAVEL` | — | IP do proxy reverso cujo `X-Forwarded-For` é aceito (ex.: `127.0.0.1` com `tailscale serve`) |
-| `REDES` | `192.168.1.0/24` | Uma ou mais redes, separadas por vírgula (máx. 4096 IPs) |
+| `REDES` | `192.168.1.0/24` | Uma ou mais redes, separadas por vírgula (máx. 4096 IPs). Vale para uma placa com vários IPs |
 | `GATEWAY` / `SERVIDOR` | `192.168.1.1` / `.3` | Gateway (eventos `GATEWAY_*`) e IP do servidor |
 | `INTERNET_ALVOS` | `1.1.1.1,8.8.8.8` | Alvos externos testados a cada varredura (eventos `INTERNET_*`); `0` desliga |
 | `INTERVALO` / `MAX_WORKERS` | `60` / `50` | Segundos entre varreduras / threads de ping |
@@ -172,7 +174,7 @@ Todos os scripts leem a mesma configuração (`monitor/config.py`). Lista comple
 | `MAPA_CENTRO_PADRAO` | — | `lat,lng` (ou link do Google Maps) onde o modal "Novo mapa geográfico" abre |
 | `NOMINATIM_ATIVO` / `NOMINATIM_URL` | `1` / nominatim.openstreetmap.org | Busca de endereço (`0` desliga; continua dando para colar link/coordenadas) |
 | `NOMINATIM_CONTATO` | — | E-mail ou URL enviado no User-Agent (recomendado pela política do Nominatim) |
-| `PARTICOES` | `/` | Partições no card de armazenamento |
+| `PARTICOES` | `/` (Windows: `C:\`) | Partições/unidades no card de armazenamento, quantas quiser (o painel lista as do computador) |
 | `RETENCAO_DIAS` / `_SMART_` / `_EVENTOS_` | `7` / `30` / `180` | Dias guardados de latência, S.M.A.R.T. e eventos |
 | `DISPOSITIVOS_CONHECIDOS` | — | `IP=Nome,...` — não geram evento NOVO |
 

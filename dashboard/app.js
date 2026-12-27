@@ -165,7 +165,12 @@
       (dados.memoria.usada_fmt || "?") + " de " + (dados.memoria.total_fmt || "?"));
 
     var lista = Array.isArray(dados.armazenamento) ? dados.armazenamento : [];
-    porId("armazenamento-valor").innerHTML = lista.map(function (s) {
+    // Muitas unidades: o card ocupa a linha inteira e as unidades viram uma grade
+    var caixa = porId("armazenamento-valor"), muitas = lista.length > 2;
+    caixa.classList.toggle("storage-lista", muitas);
+    caixa.closest(".card").classList.toggle("card-largo", muitas);
+    caixa.closest(".cards").classList.toggle("muitas-unidades", muitas);
+    caixa.innerHTML = lista.map(function (s) {
       var p = Number(s.percentual) || 0;
       return '<div class="storage-item"><div><strong>' + escapar(s.particao) + '</strong></div>' +
         '<div class="storage-percentual">' + p.toFixed(1) + '%</div>' +
@@ -1275,6 +1280,60 @@
 
   // ----------------------------------------------------- configuracoes
   var configOriginal = {};   // chave -> valor exibido ao abrir: so vai o que mudou
+  var configOpcoes = {};     // chave -> redes/unidades deste computador, para marcar
+
+  function formatarBytes(valor) {
+    var nomes = ["B", "KiB", "MiB", "GiB", "TiB"], i = 0;
+    valor = Number(valor) || 0;
+    while (valor >= 1024 && i < nomes.length - 1) { valor /= 1024; i++; }
+    return (i ? valor.toFixed(1) : String(valor)) + " " + nomes[i];
+  }
+
+  function itensLista(texto) {
+    return String(texto || "").split(",").map(function (s) { return s.trim(); }).filter(Boolean);
+  }
+
+  // "c:" e "C:\" sao a mesma unidade
+  function mesmoItem(a, b) {
+    function normal(s) { return String(s).toLowerCase().replace(/[\\/]+$/, ""); }
+    return normal(a) === normal(b);
+  }
+
+  function opcoesConfig(c) {
+    var lista = configOpcoes[c.chave];
+    if (!Array.isArray(lista) || !lista.length) return "";
+    var atuais = itensLista(c.valor), redes = c.chave === "REDES";
+    return '<div class="cfg-opcoes"><div class="cfg-opcoes-topo"><small>' +
+      (redes ? "Redes deste computador" : "Unidades deste computador") + " (" + lista.length + ")</small>" +
+      (!redes && lista.length > 1
+        ? '<button type="button" class="cfg-marcar" data-marcar-todas="' + c.chave + '">Marcar todas</button>' : "") +
+      "</div>" + lista.map(function (o) {
+        var detalhe = redes ? "IP " + o.ip + " · " + o.adaptador + (o.principal ? " (principal)" : "")
+          : formatarBytes(o.total);
+        var marcado = atuais.some(function (a) { return mesmoItem(a, o.valor); });
+        return '<label class="cfg-opcao"><input type="checkbox" data-opcao="' + c.chave + '" value="' +
+          escapar(o.valor) + '"' + (marcado ? " checked" : "") + "><b>" + escapar(o.valor) + "</b><small>" +
+          escapar(detalhe) + "</small></label>";
+      }).join("") + "</div>";
+  }
+
+  // Marcar uma opcao reescreve o campo de texto; o que foi digitado a mais continua no fim
+  function aplicarOpcoes(chave) {
+    var campo = porId("cfg-" + chave);
+    var caixas = Array.prototype.slice.call(porId("form-config").querySelectorAll('[data-opcao="' + chave + '"]'));
+    var digitados = itensLista(campo.value).filter(function (a) {
+      return !caixas.some(function (el) { return mesmoItem(a, el.value); });
+    });
+    campo.value = caixas.filter(function (el) { return el.checked; })
+      .map(function (el) { return el.value; }).concat(digitados).join(",");
+  }
+
+  function sincronizarOpcoes(chave) {
+    var atuais = itensLista(porId("cfg-" + chave).value);
+    porId("form-config").querySelectorAll('[data-opcao="' + chave + '"]').forEach(function (el) {
+      el.checked = atuais.some(function (a) { return mesmoItem(a, el.value); });
+    });
+  }
 
   function campoConfig(c) {
     var id = "cfg-" + c.chave;
@@ -1287,7 +1346,7 @@
       : c.tipo === "segredo" ? ' type="password" autocomplete="new-password"' : ' type="text"';
     return '<div class="campo-form"><label for="' + id + '">' + escapar(c.rotulo) + "</label><input" + atributos +
       ' id="' + id + '" data-cfg="' + c.chave + '" value="' + escapar(c.valor || "") + '" placeholder="' +
-      (c.definido ? "•••••• (deixe vazio para manter)" : "") + '">' + ajuda +
+      (c.definido ? "•••••• (deixe vazio para manter)" : "") + '">' + ajuda + opcoesConfig(c) +
       (c.tipo === "segredo" && c.definido && c.chave !== "DASH_PASS"
         ? '<label class="cfg-apagar"><input type="checkbox" data-apagar="' + c.chave + '"> Apagar o valor salvo</label>' : "") +
       "</div>";
@@ -1298,6 +1357,7 @@
     try { dados = await buscar("/api/configuracoes"); }
     catch (e) { mostrarToast("Erro ao abrir as configurações: " + e.message, true); return; }
     configOriginal = {};
+    configOpcoes = dados.opcoes || {};
     porId("form-config").innerHTML = dados.grupos.map(function (g, i) {
       g.campos.forEach(function (c) { configOriginal[c.chave] = c.tipo === "segredo" ? "" : c.valor; });
       return '<details class="cfg-grupo"' + (i === 0 ? " open" : "") + "><summary>" + escapar(g.nome) + "</summary>" +
@@ -1448,6 +1508,20 @@
     porId("btn-config").addEventListener("click", abrirConfiguracoes);
     porId("config-salvar").addEventListener("click", salvarConfiguracoes);
     porId("form-config").addEventListener("submit", function (e) { e.preventDefault(); salvarConfiguracoes(); });
+    porId("form-config").addEventListener("change", function (e) {
+      var chave = e.target.getAttribute("data-opcao");
+      if (chave) aplicarOpcoes(chave);
+    });
+    porId("form-config").addEventListener("input", function (e) {
+      var chave = e.target.getAttribute("data-cfg");
+      if (chave && configOpcoes[chave]) sincronizarOpcoes(chave);
+    });
+    porId("form-config").addEventListener("click", function (e) {
+      var chave = e.target.getAttribute("data-marcar-todas");
+      if (!chave) return;
+      porId("form-config").querySelectorAll('[data-opcao="' + chave + '"]').forEach(function (el) { el.checked = true; });
+      aplicarOpcoes(chave);
+    });
     porId("modal-salvar").addEventListener("click", salvarDispositivo);
     porId("modal-excluir").addEventListener("click", excluirDispositivo);
     porId("edit-tipo").addEventListener("change", atualizarGrupoCamera);

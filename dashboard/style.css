@@ -326,6 +326,20 @@ body {
   margin-top: 2px;
 }
 
+/* Mais de 2 unidades: o card ocupa a linha inteira e as unidades viram uma grade */
+.cards.muitas-unidades { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.card.card-largo { grid-column: 1 / -1; }
+.storage-lista {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  gap: 8px;
+  max-height: 420px;
+  overflow-y: auto;
+}
+.storage-lista .storage-item { margin: 0; padding: 10px; }
+.storage-lista .storage-item strong { font-size: 1rem; }
+.storage-lista .storage-percentual { font-size: 1rem; }
+
 /* Badges de status nos cards */
 .badge-status {
   position: absolute;
@@ -566,7 +580,7 @@ td.vazio, li.vazio {
 @media (max-width: 640px) {
   .cabecalho-inner { padding: 14px 16px; }
   .container { padding: 20px 14px 32px; }
-  .cards { grid-template-columns: 1fr; }
+  .cards, .cards.muitas-unidades { grid-template-columns: 1fr; }
   .card-valor { font-size: 1.5rem; }
   .secao-cabecalho { align-items: flex-start; flex-direction: column; gap: 6px; }
   .evento { align-items: flex-start; }
@@ -1157,6 +1171,24 @@ a.filtro-btn { display: inline-block; text-decoration: none; }
 .cfg-grupo[open] { padding-bottom: 8px; }
 .cfg-grupo summary { cursor: pointer; padding: 10px 0; font-weight: 600; }
 .cfg-apagar { display: flex; align-items: center; gap: 6px; margin-top: 4px; font-size: 0.75rem; }
+/* Redes e unidades encontradas neste computador, para marcar (quantas houver) */
+.cfg-opcoes {
+  margin-top: 8px; padding: 8px 10px; border: 1px dashed var(--borda); border-radius: var(--raio-sm);
+  max-height: 240px; overflow-y: auto;
+}
+.cfg-opcoes-topo { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 4px; }
+.cfg-opcoes-topo small { font-size: 0.75rem; color: var(--muted); }
+.cfg-marcar {
+  background: none; border: none; padding: 0; color: var(--azul); font: inherit; font-size: 0.75rem;
+  cursor: pointer; text-decoration: underline;
+}
+.campo-form .cfg-opcao {
+  display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 8px; margin: 0; padding: 3px 0;
+  font-size: 0.85rem; font-weight: 400; color: var(--texto); cursor: pointer;
+}
+.cfg-opcao input { margin: 0; align-self: center; }
+.cfg-opcao b { font-weight: 600; }
+.cfg-opcao small { font-size: 0.75rem; color: var(--muted); }
 /* Botoes sempre visiveis em janelas compridas */
 .modal-rodape { position: sticky; bottom: 0; z-index: 2; background: var(--superficie); }
 .dica-campo.espaco { margin-top: 0; }

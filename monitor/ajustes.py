@@ -13,14 +13,15 @@ import tempfile
 import threading
 
 from . import config as mconfig
-from . import plataforma
+from . import plataforma, primeira_config
 
 _trava = threading.Lock()
 
 # chave, rotulo, tipo (texto|numero|sim_nao|segredo), ajuda, minimo, maximo
 GRUPOS = [
     ("Rede", [
-        ("REDES", "Redes monitoradas", "texto", "Uma ou mais, separadas por vírgula. Ex.: 192.168.1.0/24", None, None),
+        ("REDES", "Redes monitoradas", "texto",
+         "Uma ou mais, separadas por vírgula. Ex.: 192.168.1.0/24,172.20.20.0/24", None, None),
         ("GATEWAY", "IP do gateway (roteador)", "texto", "", None, None),
         ("SERVIDOR", "IP deste servidor", "texto", "", None, None),
         ("INTERNET_ALVOS", "Alvos para testar a internet", "texto", "Basta um responder. 0 = não testar", None, None),
@@ -48,7 +49,8 @@ GRUPOS = [
         ("PROXY_CONFIAVEL", "IP do proxy reverso", "texto", "Só se houver um (ex.: tailscale serve). Normalmente vazio", None, None),
     ]),
     ("Discos e armazenamento", [
-        ("PARTICOES", "Partições exibidas", "texto", "Separadas por vírgula", None, None),
+        ("PARTICOES", "Unidades exibidas", "texto", "Separadas por vírgula. Ex.: "
+         + ("C:\\,D:\\,E:\\" if plataforma.WINDOWS else "/,/mnt/dados"), None, None),
         ("SMART_INTERVALO", "Intervalo de leitura dos discos (s)", "numero", "", 60, 86400),
         ("SMART_TEMP_MAX", "Temperatura máxima (°C)", "numero", "", 20, 120),
         ("SMART_ALERTA_COOLDOWN", "Tempo entre alertas de temperatura (s)", "numero", "", 0, 604800),
@@ -112,6 +114,22 @@ def descrever(cfg):
             itens.append(item)
         grupos.append({"nome": nome, "campos": itens})
     return grupos
+
+
+def opcoes(enderecos=plataforma.enderecos_locais, unidades=plataforma.unidades_disco):
+    """O que este computador tem para marcar no painel, sem limite de quantidade.
+
+    REDES: uma por rede dos IPs de todas as placas (a mesma placa pode ter varios IPs).
+    PARTICOES: as unidades de disco que da para ler agora, com o tamanho total em bytes.
+    """
+    redes = []
+    for endereco in enderecos():
+        rede = primeira_config.rede_monitorada(endereco["ip"], endereco["prefixo"])
+        if any(r["valor"] == rede for r in redes):
+            continue
+        redes.append({"valor": rede, "ip": endereco["ip"], "adaptador": endereco["adaptador"],
+                      "principal": endereco["principal"]})
+    return {"REDES": redes, "PARTICOES": [{"valor": u, "total": total} for u, total in unidades()]}
 
 
 def _ip(texto, rotulo):

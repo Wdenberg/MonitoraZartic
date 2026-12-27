@@ -27,7 +27,17 @@ if WINDOWS:
     _iphlpapi.IcmpSendEcho.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.c_char_p, wintypes.WORD,
                                        ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD]
     _iphlpapi.IcmpSendEcho.restype = wintypes.DWORD
+    _iphlpapi.ConvertInterfaceIndexToLuid.argtypes = [wintypes.ULONG, ctypes.POINTER(ctypes.c_ulonglong)]
+    _iphlpapi.ConvertInterfaceIndexToLuid.restype = wintypes.DWORD
+    _iphlpapi.ConvertInterfaceLuidToAlias.argtypes = [ctypes.POINTER(ctypes.c_ulonglong), wintypes.LPWSTR,
+                                                      ctypes.c_size_t]
+    _iphlpapi.ConvertInterfaceLuidToAlias.restype = wintypes.DWORD
     _kernel32.GetTickCount64.restype = ctypes.c_ulonglong
+    _kernel32.GetLogicalDrives.restype = wintypes.DWORD
+    _kernel32.GetDriveTypeW.argtypes = [wintypes.LPCWSTR]
+    _kernel32.GetDriveTypeW.restype = wintypes.UINT
+    _kernel32.SetThreadErrorMode.argtypes = [wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
+    _kernel32.SetThreadErrorMode.restype = wintypes.BOOL
 
 
 # ---------------------------------------------------------------------------
@@ -150,36 +160,98 @@ def _arp_windows():
 
 
 def interface_principal():
-    """(ip, prefixo ou mascara, gateway) da interface que leva a internet, ou None."""
-    return _interface_windows() if WINDOWS else _interface_linux()
+    """(ip, prefixo, gateway) da interface que leva a internet, ou None."""
+    for endereco in enderecos_locais():
+        if endereco["principal"] and endereco["gateway"]:
+            return endereco["ip"], str(endereco["prefixo"]), endereco["gateway"]
+    return None
 
 
-def _interface_linux():
+def enderecos_locais():
+    """Todos os IPv4 deste computador, um por item (a mesma placa pode ter varios):
+
+    {"ip", "prefixo" (int), "rede", "adaptador", "gateway" (o da rede do IP, ou ""),
+     "principal" (placa da rota padrao)}. A placa principal vem primeiro e, nela, o IP
+    da rede do gateway. Fica de fora loopback e 169.254. Lista vazia se nao der para ler.
+    """
+    try:
+        return montar_enderecos(_adaptadores_windows() if WINDOWS else _adaptadores_linux())
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, AttributeError):
+        return []
+
+
+def montar_enderecos(adaptadores):
+    """[{"nome", "ips": [(ip, prefixo ou mascara)], "gateways": [ip], "principal": bool}] -> enderecos.
+
+    Sem placa marcada como principal, vale a primeira que tem gateway numa das suas redes.
+    """
+    import ipaddress
+    enderecos = []
+    for ordem, adaptador in enumerate(adaptadores):
+        for ip, prefixo in adaptador["ips"]:
+            try:
+                interface = ipaddress.IPv4Interface("%s/%s" % (ip, prefixo))
+            except ValueError:
+                continue
+            if interface.ip.is_loopback or interface.ip.is_link_local or interface.ip.is_unspecified:
+                continue
+            gateway = ""
+            for candidato in adaptador["gateways"]:
+                try:
+                    if ipaddress.IPv4Address(candidato) in interface.network and candidato != str(interface.ip):
+                        gateway = candidato
+                        break
+                except ValueError:
+                    continue
+            enderecos.append({"ip": str(interface.ip), "prefixo": interface.network.prefixlen,
+                              "rede": str(interface.network), "adaptador": adaptador["nome"],
+                              "gateway": gateway, "principal": bool(adaptador.get("principal")), "_ordem": ordem})
+    if not any(e["principal"] for e in enderecos):
+        primeira = next((e["_ordem"] for e in enderecos if e["gateway"]), None)
+        for endereco in enderecos:
+            endereco["principal"] = endereco["_ordem"] == primeira
+    enderecos.sort(key=lambda e: (not e["principal"], e["_ordem"], not e["gateway"]))
+    for endereco in enderecos:
+        del endereco["_ordem"]
+    return enderecos
+
+
+def _adaptadores_linux():
     import json
 
     def consultar(*args):
         return json.loads(executar(["ip", "-j", "-4"] + list(args), 10).stdout or b"[]")
-    try:
-        rota = next(r for r in consultar("route", "show", "default") if r.get("gateway"))
-        enderecos = consultar("addr", "show", "dev", rota["dev"])[0]["addr_info"]
-        return escolher_endereco([(e["local"], str(e["prefixlen"])) for e in enderecos], rota["gateway"])
-    except (OSError, subprocess.SubprocessError, StopIteration, ValueError, KeyError, IndexError):
-        return None
-
-
-def escolher_endereco(enderecos, gateway):
-    """O endereco (ip, prefixo/mascara) que esta na mesma rede do gateway."""
-    import ipaddress
-    for ip, prefixo in enderecos:
-        try:
-            if ipaddress.ip_address(gateway) in ipaddress.ip_interface("%s/%s" % (ip, prefixo)).network:
-                return ip, prefixo, gateway
-        except ValueError:
+    gateways = {}
+    for rota in consultar("route", "show", "default"):
+        if rota.get("gateway") and rota.get("dev"):
+            gateways.setdefault(rota["dev"], []).append(rota["gateway"])
+    principal = next(iter(gateways), None)   # a primeira rota padrao e a de menor metrica
+    adaptadores = []
+    for interface in consultar("addr", "show"):
+        nome = interface.get("ifname", "")
+        if interface.get("link_type") == "loopback" or "LOOPBACK" in interface.get("flags", []):
             continue
-    return None
+        ips = [(e["local"], e["prefixlen"]) for e in interface.get("addr_info", [])
+               if e.get("family", "inet") == "inet" and "local" in e]
+        if ips:
+            adaptadores.append({"nome": nome, "ips": ips, "gateways": gateways.get(nome, []),
+                                "principal": nome == principal})
+    return adaptadores
 
 
-def _interface_windows():
+def _apelido_windows(indice):
+    """Nome da placa como aparece no Windows ("Ethernet", "Wi-Fi"), ou "" se nao der."""
+    luid = ctypes.c_ulonglong(0)
+    if _iphlpapi.ConvertInterfaceIndexToLuid(indice, ctypes.byref(luid)) != 0:
+        return ""
+    nome = ctypes.create_unicode_buffer(257)
+    if _iphlpapi.ConvertInterfaceLuidToAlias(ctypes.byref(luid), nome, len(nome)) != 0:
+        return ""
+    return nome.value
+
+
+def _adaptadores_windows():
+    """GetAdaptersInfo: cada placa com todos os seus IPv4 (os adicionais tambem)."""
     class Endereco(ctypes.Structure):
         pass
     Endereco._fields_ = [("proximo", ctypes.POINTER(Endereco)), ("ip", ctypes.c_char * 16),
@@ -201,24 +273,31 @@ def _interface_windows():
             no = no.proximo.contents
 
     tamanho = wintypes.ULONG(0)
-    if _iphlpapi.GetAdaptersInfo(None, ctypes.byref(tamanho)) != 111 or not tamanho.value:
-        return None
-    buffer = ctypes.create_string_buffer(tamanho.value)
-    if _iphlpapi.GetAdaptersInfo(buffer, ctypes.byref(tamanho)) != 0:
-        return None
+    for _ in range(5):   # a lista pode crescer entre uma chamada e outra
+        buffer = ctypes.create_string_buffer(max(tamanho.value, 1))
+        codigo = _iphlpapi.GetAdaptersInfo(buffer if tamanho.value else None, ctypes.byref(tamanho))
+        if codigo == 0 and tamanho.value:
+            break
+        if codigo == 232:   # ERROR_NO_DATA: nenhuma placa
+            return []
+        if codigo != 111:   # ERROR_BUFFER_OVERFLOW: tenta de novo com o tamanho pedido
+            raise OSError("GetAdaptersInfo falhou (codigo %d)" % codigo)
+    else:
+        raise OSError("GetAdaptersInfo: a lista de placas nao parou de mudar")
     melhor = wintypes.DWORD(0)
-    _iphlpapi.GetBestInterface(struct.unpack("<L", socket.inet_aton("8.8.8.8"))[0], ctypes.byref(melhor))
-    achados = []
+    if _iphlpapi.GetBestInterface(struct.unpack("<L", socket.inet_aton("8.8.8.8"))[0], ctypes.byref(melhor)):
+        melhor.value = 0   # sem rota para a internet: montar_enderecos escolhe pela placa com gateway
+    adaptadores = []
     no = ctypes.cast(buffer, ctypes.POINTER(Adaptador))
     while no:
         adaptador = no.contents
-        for gateway, _ in textos(adaptador.gateways):
-            if gateway and gateway != "0.0.0.0":
-                achado = escolher_endereco(list(textos(adaptador.ips)), gateway)
-                if achado:
-                    achados.append((adaptador.indice != melhor.value, achado))
+        nome = _apelido_windows(adaptador.indice) or adaptador.descricao.decode("mbcs", "replace")
+        adaptadores.append({
+            "nome": nome, "ips": list(textos(adaptador.ips)),
+            "gateways": [g for g, _ in textos(adaptador.gateways) if g and g != "0.0.0.0"],
+            "principal": bool(melhor.value) and adaptador.indice == melhor.value})
         no = adaptador.proximo
-    return min(achados)[1] if achados else None
+    return adaptadores
 
 
 # ---------------------------------------------------------------------------
@@ -306,5 +385,61 @@ def listar_discos():
 
 def uso_disco(particao):
     """(total, usada, livre) em bytes. Lanca OSError se nao estiver montada."""
-    uso = shutil.disk_usage(particao)
+    if not WINDOWS:
+        uso = shutil.disk_usage(particao)
+        return uso.total, uso.used, uso.free
+    # Leitor de cartao vazio: sem isto o Windows pode abrir a janela "insira um disco"
+    anterior = wintypes.DWORD(0)
+    _kernel32.SetThreadErrorMode(0x0001, ctypes.byref(anterior))   # SEM_FAILCRITICALERRORS
+    try:
+        uso = shutil.disk_usage(particao)
+    finally:
+        _kernel32.SetThreadErrorMode(anterior.value, None)
     return uso.total, uso.used, uso.free
+
+
+# Sistemas de arquivos de disco de verdade (fora: proc, tmpfs, overlay, squashfs dos snaps...)
+_FS_DE_DISCO = {"ext2", "ext3", "ext4", "xfs", "btrfs", "zfs", "f2fs", "jfs", "reiserfs", "vfat", "exfat",
+                "ntfs", "ntfs3", "fuseblk", "hfsplus", "nfs", "nfs4", "cifs", "smb3"}
+
+
+def interpretar_montagens(texto):
+    """/proc/mounts -> pontos de montagem de discos, sem os de servico e um por dispositivo.
+
+    O mesmo dispositivo montado em mais de um lugar (bind, subvolume) tem o mesmo espaco: fica o primeiro.
+    """
+    pontos, vistos = [], set()
+    for linha in texto.splitlines():
+        partes = linha.split()
+        if len(partes) < 3 or partes[2] not in _FS_DE_DISCO or partes[0].startswith("/dev/loop"):
+            continue
+        ponto = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), partes[1])   # \040 = espaco
+        if ponto.startswith(("/snap/", "/run/", "/var/lib/docker/", "/boot/efi")) or partes[0] in vistos:
+            continue
+        vistos.add(partes[0])
+        pontos.append(ponto)
+    return pontos
+
+
+def unidades_disco():
+    """[(unidade ou ponto de montagem, total em bytes)] que da para ler agora, sem limite de quantidade."""
+    if WINDOWS:
+        mascara = _kernel32.GetLogicalDrives()
+        # 2 removivel, 3 fixa, 4 de rede, 6 RAM disk (fora: 5 CD/DVD e 1 sem raiz)
+        candidatas = ["%s:\\" % chr(65 + i) for i in range(26)
+                      if mascara & (1 << i) and _kernel32.GetDriveTypeW("%s:\\" % chr(65 + i)) in (2, 3, 4, 6)]
+    else:
+        try:
+            with open("/proc/mounts", "r", encoding="utf-8", errors="replace") as arquivo:
+                candidatas = interpretar_montagens(arquivo.read())
+        except OSError:
+            candidatas = particoes_padrao()
+    unidades = []
+    for unidade in candidatas:
+        try:
+            total = uso_disco(unidade)[0]
+        except OSError:
+            continue   # sem midia, desmontada ou sem permissao
+        if total:
+            unidades.append((unidade, total))
+    return unidades

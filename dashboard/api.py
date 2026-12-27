@@ -549,7 +549,7 @@ class Manipulador(BaseHTTPRequestHandler):
         if caminho == "/api/metricas":
             return self.enviar_json(obter_metricas())
         if caminho == "/api/configuracoes":
-            return self.enviar_json({"grupos": ajustes.descrever(CFG)})
+            return self.enviar_json({"grupos": ajustes.descrever(CFG), "opcoes": ajustes.opcoes()})
         if caminho == "/api/config":
             return self.enviar_json({
                 "limite_latencia": CFG.limite_latencia, "redes": CFG.redes,

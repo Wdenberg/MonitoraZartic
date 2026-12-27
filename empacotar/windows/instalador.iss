@@ -1,4 +1,4 @@
-; Inno Setup 6: iscc /DVersao=2.4.0 empacotar\windows\instalador.iss   (depois do PyInstaller)
+; Inno Setup 6: iscc /DVersao=2.5.0 empacotar\windows\instalador.iss   (depois do PyInstaller)
 #ifndef Versao
   #error Informe a versao: iscc /DVersao=x.y.z
 #endif
@@ -36,7 +36,11 @@ Name: "{group}\Painel do Monitor de Rede"; Filename: "http://localhost:8081/"
 Name: "{group}\Reiniciar serviços"; Filename: "{app}\MonitorRede.exe"; Parameters: "reiniciar"
 
 [Run]
-Filename: "http://localhost:8081/"; Description: "Abrir o painel (usuário: admin)"; Flags: postinstall shellexec nowait skipifsilent; Check: InstalouBem
+; Pelo explorer.exe (64 bits) e nao abrindo a URL direto: o instalador e de 32 bits, e em
+; PCs em que o Edge foi removido (Winhance, OpenWebSearch) o link http passa por um
+; redirecionador em System32, que um programa de 32 bits nao enxerga ("ShellExecuteEx
+; falhou; codigo 2").
+Filename: "{win}\explorer.exe"; Parameters: "http://localhost:8081/"; Description: "Abrir o painel (usuário: admin)"; Flags: postinstall nowait skipifsilent; Check: InstalouBem
 
 [UninstallRun]
 Filename: "{app}\MonitorRede.exe"; Parameters: "desinstalar"; Flags: runhidden waituntilterminated; RunOnceId: "Servicos"
