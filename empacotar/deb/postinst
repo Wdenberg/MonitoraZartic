@@ -1,0 +1,61 @@
+#!/bin/sh
+set -e
+UNIDADES="monitor-rede-agente.service monitor-rede-painel.service"
+CONF=/etc/monitor-rede/monitor-rede.env
+
+if [ "$1" = configure ]; then
+    if ! getent passwd monitor-rede >/dev/null; then
+        adduser --system --group --quiet --no-create-home --home /var/lib/monitor-rede \
+            --shell /usr/sbin/nologin monitor-rede
+    fi
+    install -d -o root -g root -m 755 /etc/monitor-rede
+    install -d -o root -g monitor-rede -m 2770 /var/lib/monitor-rede
+    # Bancos criados por versoes antigas nao davam escrita ao grupo
+    for f in rede_monitor.db rede_monitor.db-wal rede_monitor.db-shm; do
+        if [ -f "/var/lib/monitor-rede/$f" ]; then chmod 660 "/var/lib/monitor-rede/$f"; fi
+    done
+    NOVA=
+    if [ ! -e "$CONF" ]; then
+        NOVA=1
+        (umask 077; cd /usr/lib/monitor-rede; python3 -B -m monitor.primeira_config \
+            /usr/share/monitor-rede/monitor-rede.env.modelo /var/lib/monitor-rede > "$CONF.tmp")
+        chown root:monitor-rede "$CONF.tmp"
+        chmod 640 "$CONF.tmp"
+        mv "$CONF.tmp" "$CONF"
+    fi
+
+    # Instalacao manual antiga ainda ligada: nao disputa a porta nem varre em dobro
+    ANTIGA=
+    if [ -d /run/systemd/system ]; then
+        for u in agente_rede.service dashboard_api.service; do
+            if systemctl is-enabled --quiet "$u" 2>/dev/null || systemctl is-active --quiet "$u" 2>/dev/null; then
+                ANTIGA=1
+            fi
+        done
+        systemctl --system daemon-reload || true
+    fi
+    if [ -n "$ANTIGA" ]; then
+        echo "monitor-rede: encontrei a instalacao manual em uso; os servicos novos NAO foram ligados."
+        echo "monitor-rede: para trazer dados e configuracao, rode:  sudo monitor-rede migrar"
+        exit 0
+    fi
+
+    for u in $UNIDADES; do
+        deb-systemd-helper unmask "$u" >/dev/null || true
+        if deb-systemd-helper --quiet was-enabled "$u"; then
+            deb-systemd-helper enable "$u" >/dev/null || true
+        else
+            deb-systemd-helper update-state "$u" >/dev/null || true
+        fi
+    done
+    if [ -d /run/systemd/system ]; then
+        if [ -n "$2" ]; then ACAO=restart; else ACAO=start; fi
+        # shellcheck disable=SC2086
+        deb-systemd-invoke $ACAO $UNIDADES >/dev/null || true
+    fi
+    if [ -n "$NOVA" ]; then
+        echo "monitor-rede: painel na porta 8081. Usuario e senha:  sudo grep ^DASH_ $CONF"
+        echo "monitor-rede: confira REDES e GATEWAY nesse arquivo e reinicie com:"
+        echo "monitor-rede:   sudo systemctl restart monitor-rede-agente monitor-rede-painel"
+    fi
+fi

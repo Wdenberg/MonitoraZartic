@@ -1,0 +1,19 @@
+#!/bin/sh
+# Comando unico: consulta, exportacao e migracao.
+CONF=/etc/monitor-rede/monitor-rede.env
+LIB=/usr/lib/monitor-rede
+if [ "$1" = migrar ]; then
+    shift
+    exec python3 -B "$LIB/pacote/migrar.py" "$@"
+fi
+if [ ! -r "$CONF" ]; then
+    echo "Sem permissao para ler $CONF. Use: sudo monitor-rede $*" >&2
+    exit 1
+fi
+umask 0007
+export MONITOR_ENV_FILE="$CONF"
+if [ "$1" = exportar ]; then
+    shift
+    exec python3 -B "$LIB/exportar.py" "$@"
+fi
+exec python3 -B "$LIB/rede_cli.py" "$@"

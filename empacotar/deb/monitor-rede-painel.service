@@ -1,0 +1,35 @@
+[Unit]
+Description=Monitor de Rede - API e painel web
+After=network-online.target monitor-rede-agente.service
+Wants=network-online.target
+StartLimitBurst=5
+StartLimitIntervalSec=120
+
+[Service]
+Type=simple
+User=monitor-rede
+Group=monitor-rede
+UMask=0007
+WorkingDirectory=/var/lib/monitor-rede
+Environment=PYTHONUNBUFFERED=1 MONITOR_ENV_FILE=/etc/monitor-rede/monitor-rede.env
+EnvironmentFile=/etc/monitor-rede/monitor-rede.env
+ExecStart=/usr/bin/python3 -B /usr/lib/monitor-rede/dashboard/api.py
+Restart=always
+RestartSec=10
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/monitor-rede
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

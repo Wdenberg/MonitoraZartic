@@ -7,9 +7,9 @@
   <title>Monitor de Rede</title>
   <!-- Leaflet 1.9.4 servido localmente (sem CDN): dashboard/vendor/leaflet/ -->
   <link rel="stylesheet" href="/vendor/leaflet/leaflet.css?v=1.9.4">
-  <link rel="stylesheet" href="/style.css?v=5">
+  <link rel="stylesheet" href="/style.css?v=6">
   <script src="/vendor/leaflet/leaflet.js?v=1.9.4" defer></script>
-  <script src="/app.js?v=5" defer></script>
+  <script src="/app.js?v=6" defer></script>
 </head>
 <body>
 
@@ -23,6 +23,7 @@
         <span class="ponto"></span>
         <span id="status-texto">Conectando...</span>
       </div>
+      <button type="button" id="btn-config" class="btn-tema" title="Configurações" aria-label="Configurações">⚙️</button>
       <button type="button" id="btn-tema" class="btn-tema" title="Alternar tema claro/escuro">🌙</button>
     </div>
   </header>
@@ -232,6 +233,22 @@
         <span class="espaco"></span>
         <button type="button" class="btn btn-secundario" data-fechar="modal-editar">Cancelar</button>
         <button type="button" class="btn btn-primary" id="modal-salvar">Salvar</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: configuracoes (campos montados pelo app.js a partir de /api/configuracoes) -->
+  <div id="modal-config" class="modal">
+    <div class="modal-conteudo modal-largo">
+      <div class="modal-cabecalho">
+        <h3>⚙️ Configurações</h3>
+        <button type="button" class="modal-fechar" data-fechar="modal-config" aria-label="Fechar">&times;</button>
+      </div>
+      <div class="modal-corpo"><form id="form-config" autocomplete="off"></form></div>
+      <div class="modal-rodape">
+        <span id="config-msg" class="dica-campo espaco" role="status"></span>
+        <button type="button" class="btn btn-secundario" data-fechar="modal-config">Cancelar</button>
+        <button type="button" class="btn btn-primary" id="config-salvar">Salvar</button>
       </div>
     </div>
   </div>

@@ -1,0 +1,34 @@
+[Unit]
+Description=Monitor de Rede - agente de coleta
+After=network-online.target
+Wants=network-online.target
+StartLimitBurst=5
+StartLimitIntervalSec=120
+
+[Service]
+Type=simple
+# Root apenas porque o smartctl precisa ler os discos. O codigo fica em /usr/lib
+# (so root altera) e a unica pasta gravavel e a de dados.
+User=root
+Group=monitor-rede
+UMask=0007
+WorkingDirectory=/var/lib/monitor-rede
+Environment=PYTHONUNBUFFERED=1 MONITOR_ENV_FILE=/etc/monitor-rede/monitor-rede.env
+EnvironmentFile=/etc/monitor-rede/monitor-rede.env
+ExecStart=/usr/bin/python3 -B /usr/lib/monitor-rede/agente_rede.py
+Restart=always
+RestartSec=10
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/monitor-rede
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target

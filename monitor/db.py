@@ -10,6 +10,7 @@ e NUNCA com datetime('now') do SQLite, que devolve UTC.
 
 import json
 import os
+import pathlib
 import re
 import sqlite3
 import time
@@ -181,16 +182,29 @@ def instante_atras(segundos):
 # Conexao
 # ---------------------------------------------------------------------------
 
+def uri_leitura(caminho):
+    """URI do SQLite; escapa '?', '#' e '%' e aceita caminhos do Windows (C:\\...)."""
+    return pathlib.Path(os.path.abspath(caminho)).as_uri() + "?mode=ro"
+
+
 def conectar(caminho, somente_leitura=False, multithread=False):
     """Abre o banco. Em somente leitura devolve None se o arquivo nao existir."""
     if somente_leitura:
         if not os.path.exists(caminho):
             return None
-        conn = sqlite3.connect("file:%s?mode=ro" % caminho, uri=True, timeout=10,
+        conn = sqlite3.connect(uri_leitura(caminho), uri=True, timeout=10,
                                check_same_thread=not multithread)
     else:
         pasta = os.path.dirname(os.path.abspath(caminho))
         os.makedirs(pasta, exist_ok=True)
+        # O SQLite criaria com 0644; agente (root) e API (outro usuario, mesmo grupo)
+        # precisam escrever. Os arquivos -wal/-shm herdam esta permissao.
+        # O_EXCL: nunca abrir um banco existente por fora do SQLite, pois fechar o
+        # descritor soltaria as travas (POSIX) das outras conexoes deste processo.
+        try:
+            os.close(os.open(caminho, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o660))
+        except FileExistsError:
+            pass
         conn = sqlite3.connect(caminho, timeout=30, check_same_thread=not multithread)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA busy_timeout = 10000")

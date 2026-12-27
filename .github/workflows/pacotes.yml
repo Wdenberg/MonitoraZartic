@@ -1,0 +1,46 @@
+name: Testes e pacotes
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 -W ignore -m unittest discover -s tests
+      - run: empacotar/deb/construir.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: monitor-rede-deb
+          path: dist/*.deb
+
+  windows:
+    runs-on: windows-latest
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -W ignore -m unittest discover -s tests
+      - run: pip install pyinstaller==6.22.3
+      - run: pyinstaller --noconfirm empacotar/windows/MonitorRede.spec
+      - run: choco install innosetup --no-progress -y
+      - name: Gerar o instalador
+        run: |
+          $versao = python -c "import monitor; print(monitor.__version__)"
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /Q "/DVersao=$versao" empacotar\windows\instalador.iss
+          if ($LASTEXITCODE) { exit 1 }
+      - name: Instalar, usar, atualizar e remover
+        run: empacotar\windows\testar_instalador.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MonitorRede-instalador-windows
+          path: dist/*-instalador.exe

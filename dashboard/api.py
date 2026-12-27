@@ -22,7 +22,9 @@ Endpoints (GET):
     /api/mapas/<id>/imagem         imagem da planta (404 para mapa geografico)
     /api/camera/<ip>/snapshot      JPEG ao vivo da camera (proxy)
     /api/geocodificar?q=texto      endereco -> coordenadas (proxy do Nominatim, com cache)
+    /api/configuracoes             configuracoes editaveis (senhas nunca sao devolvidas)
 Alteracao:
+    PUT    /api/configuracoes              {valores: {CHAVE: valor}, senha_atual}
     POST   /api/dispositivos               cria dispositivo manual
     PUT    /api/dispositivos/<ip>          edita dispositivo
     DELETE /api/dispositivos/<ip>          remove dispositivo
@@ -39,10 +41,10 @@ import hmac
 import ipaddress
 import json
 import math
-import mimetypes
 import os
 import platform
 import re
+import socket
 import sys
 import threading
 import time
@@ -56,9 +58,14 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from monitor import config as mconfig  # noqa: E402
-from monitor import db, exportacao, geo  # noqa: E402
+from monitor import ajustes, db, exportacao, geo, plataforma  # noqa: E402
 
-PASTA_ESTATICA = os.path.dirname(os.path.abspath(__file__))
+PASTA_ESTATICA = os.path.join(plataforma.pasta_programa(), "dashboard")
+# Explicito: no Windows o mimetypes le o registro, que pode dizer que .js e texto
+# puro, e com "nosniff" o navegador se recusaria a executa-lo
+TIPOS_ARQUIVO = {".html": "text/html", ".css": "text/css", ".js": "application/javascript",
+                 ".png": "image/png", ".jpg": "image/jpeg", ".webp": "image/webp", ".svg": "image/svg+xml"}
+RE_ESTATICO = re.compile(r"^[A-Za-z0-9_-][A-Za-z0-9._-]*(/[A-Za-z0-9_-][A-Za-z0-9._-]*)*$")
 CFG = mconfig.carregar_config()
 
 MAX_CORPO_JSON = 64 * 1024
@@ -187,14 +194,10 @@ def fmt_bytes(valor):
 
 
 def ler_cpu():
-    def amostra():
-        with open("/proc/stat", "r", encoding="utf-8") as arquivo:
-            numeros = [int(x) for x in arquivo.readline().split()[1:8]]
-        return sum(numeros), numeros[3] + numeros[4]
     try:
-        total1, ocioso1 = amostra()
+        total1, ocioso1 = plataforma.tempos_cpu()
         time.sleep(0.25)
-        total2, ocioso2 = amostra()
+        total2, ocioso2 = plataforma.tempos_cpu()
         delta = total2 - total1
         percentual = 0.0 if delta <= 0 else (1.0 - (ocioso2 - ocioso1) / delta) * 100.0
         percentual = round(max(0.0, min(100.0, percentual)), 1)
@@ -204,31 +207,17 @@ def ler_cpu():
 
 
 def ler_memoria():
-    dados = {}
-    try:
-        with open("/proc/meminfo", "r", encoding="utf-8") as arquivo:
-            for linha in arquivo:
-                chave, _, valor = linha.partition(":")
-                partes = valor.split()
-                if partes:
-                    dados[chave] = int(partes[0]) * 1024
-    except (OSError, ValueError):
-        pass
-    total = dados.get("MemTotal", 0)
-    disponivel = dados.get("MemAvailable", dados.get("MemFree", 0))
+    total, livre, disponivel = plataforma.memoria()
     usada = max(0, total - disponivel)
     percentual = round(usada / total * 100.0, 1) if total else 0.0
-    return {"total": total, "usada": usada, "livre": dados.get("MemFree", 0),
+    return {"total": total, "usada": usada, "livre": livre,
             "disponivel": disponivel, "percentual": percentual,
             "total_fmt": fmt_bytes(total), "usada_fmt": fmt_bytes(usada),
-            "livre_fmt": fmt_bytes(dados.get("MemFree", 0)), "rotulo": "%.1f%%" % percentual}
+            "livre_fmt": fmt_bytes(livre), "rotulo": "%.1f%%" % percentual}
 
 
 def ler_armazenamento(particao):
-    estat = os.statvfs(particao)
-    total = estat.f_blocks * estat.f_frsize
-    livre = estat.f_bavail * estat.f_frsize
-    usada = (estat.f_blocks - estat.f_bfree) * estat.f_frsize
+    total, usada, livre = plataforma.uso_disco(particao)
     percentual = round(usada / total * 100.0, 1) if total else 0.0
     return {"particao": particao, "total": total, "usada": usada, "livre": livre,
             "percentual": percentual, "total_fmt": fmt_bytes(total),
@@ -237,11 +226,6 @@ def ler_armazenamento(particao):
 
 
 def obter_metricas():
-    try:
-        with open("/proc/uptime", "r", encoding="utf-8") as arquivo:
-            uptime = int(float(arquivo.read().split()[0]))
-    except (OSError, ValueError):
-        uptime = 0
     armazenamento = []
     for particao in CFG.particoes:
         try:
@@ -249,7 +233,7 @@ def obter_metricas():
         except OSError:
             continue  # particao nao montada
     return {"status": "online", "timestamp": db.agora(), "hostname": platform.node(),
-            "ip_servidor": CFG.servidor, "uptime_segundos": uptime, "cpu": ler_cpu(),
+            "ip_servidor": CFG.servidor, "uptime_segundos": plataforma.uptime(), "cpu": ler_cpu(),
             "memoria": ler_memoria(), "armazenamento": armazenamento}
 
 
@@ -564,6 +548,8 @@ class Manipulador(BaseHTTPRequestHandler):
 
         if caminho == "/api/metricas":
             return self.enviar_json(obter_metricas())
+        if caminho == "/api/configuracoes":
+            return self.enviar_json({"grupos": ajustes.descrever(CFG)})
         if caminho == "/api/config":
             return self.enviar_json({
                 "limite_latencia": CFG.limite_latencia, "redes": CFG.redes,
@@ -679,7 +665,7 @@ class Manipulador(BaseHTTPRequestHandler):
             raise ErroHttp(404, "arquivo da planta nao encontrado")
         with open(caminho, "rb") as arquivo:
             corpo = arquivo.read()
-        tipo = mimetypes.guess_type(caminho)[0] or "application/octet-stream"
+        tipo = TIPOS_ARQUIVO.get(os.path.splitext(caminho)[1].lower(), "application/octet-stream")
         self.enviar_bytes(corpo, tipo)
 
     def enviar_snapshot(self, conn, ip):
@@ -697,14 +683,14 @@ class Manipulador(BaseHTTPRequestHandler):
     def enviar_arquivo(self, caminho):
         if caminho == "/":
             caminho = "/index.html"
-        relativo = os.path.normpath(caminho.lstrip("/"))
-        if relativo.startswith("..") or os.path.isabs(relativo) or relativo.endswith(".py") \
-                or "__pycache__" in relativo:
+        # So nomes simples separados por "/": barra "..", "C:", "\\" e arquivos ocultos
+        relativo = caminho.lstrip("/")
+        if not RE_ESTATICO.match(relativo) or relativo.lower().endswith((".py", ".pyc")):
             raise ErroHttp(404, "arquivo nao encontrado")
         completo = os.path.join(PASTA_ESTATICA, relativo)
         if not os.path.isfile(completo):
             raise ErroHttp(404, "arquivo nao encontrado")
-        tipo = mimetypes.guess_type(completo)[0] or "application/octet-stream"
+        tipo = TIPOS_ARQUIVO.get(os.path.splitext(completo)[1].lower(), "application/octet-stream")
         if tipo.startswith("text/") or tipo in ("application/javascript", "image/svg+xml"):
             tipo += "; charset=utf-8"
         with open(completo, "rb") as arquivo:
@@ -786,7 +772,46 @@ class Manipulador(BaseHTTPRequestHandler):
         return self.enviar_json({"sucesso": True, "id": cur.lastrowid}, 201)
 
     # -- PUT -------------------------------------------------------------
+    def salvar_configuracoes(self, dados):
+        if not isinstance(dados, dict):
+            raise ErroHttp(400, "JSON deve ser um objeto")
+        try:
+            novos = ajustes.validar(dados.get("valores"))
+        except ajustes.ErroAjuste as erro:
+            raise ErroHttp(400, str(erro))
+        if "DASH_USER" in novos or "DASH_PASS" in novos:
+            atual = str(dados.get("senha_atual") or "")
+            if not hmac.compare_digest(atual.encode(), CFG.dash_pass.encode()):
+                raise ErroHttp(403, "senha atual incorreta")
+        if "DASH_PASS" in novos and erro_senha(novos["DASH_PASS"]):
+            raise ErroHttp(400, "Nova senha: mínimo 8 caracteres, e não pode ser a de exemplo")
+        self._testar_escuta(novos)
+        ajustes.salvar(CFG, novos)
+        CFG.recarregar()
+        CABECALHOS_SEGURANCA.update(montar_cabecalhos_seguranca(CFG))
+        self.log_message("Configuracoes alteradas: %s", ", ".join(sorted(novos)))
+        return self.enviar_json({"sucesso": True, "reiniciar": any(c in novos for c in ajustes.REINICIAR)})
+
+    @staticmethod
+    def _testar_escuta(novos):
+        """Recusa porta/endereco em que o painel nao conseguiria subir de novo."""
+        if not any(c in novos for c in ajustes.REINICIAR):
+            return
+        porta = int(novos.get("PORTA", CFG.porta))
+        if porta == CFG.porta:
+            porta = 0   # a porta atual esta ocupada por nos mesmos
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as teste:
+                if not plataforma.WINDOWS:   # la essa opcao permite dividir uma porta em uso
+                    teste.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                teste.bind((novos.get("HOST_BIND", CFG.host_bind), porta))
+        except OSError:
+            raise ErroHttp(400, "Não é possível usar esse endereço ou porta neste servidor "
+                                "(em uso, reservada ou inexistente)")
+
     def rota_put(self, caminho, parametros):
+        if caminho == "/api/configuracoes":
+            return self.salvar_configuracoes(self.ler_json())
         if caminho.startswith("/api/dispositivos/"):
             ip = validar_ip(caminho.rsplit("/", 1)[1])
             campos = campos_dispositivo(self.ler_json())
@@ -918,12 +943,18 @@ class Manipulador(BaseHTTPRequestHandler):
 class Servidor(ThreadingHTTPServer):
     """Uma thread por conexao, com teto: o excedente e recusado na hora."""
     daemon_threads = True
+    allow_reuse_address = not plataforma.WINDOWS   # no Windows, outro programa poderia tomar a porta
     MAX_CONEXOES = 64
 
     def __init__(self, *args, **kwargs):
         self._vagas = threading.BoundedSemaphore(self.MAX_CONEXOES)
         self._ultimo_aviso = 0.0
         super().__init__(*args, **kwargs)
+
+    def server_bind(self):
+        if plataforma.WINDOWS:
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
 
     def process_request(self, request, client_address):
         if not self._vagas.acquire(blocking=False):

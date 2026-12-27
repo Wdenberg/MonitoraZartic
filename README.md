@@ -1,6 +1,6 @@
 # 🌐 Monitor de Rede
 
-Monitoramento de rede local em **Python puro** (somente biblioteca padrão), para Debian.
+Monitoramento de rede local em **Python puro** (somente biblioteca padrão), para Debian/Ubuntu e Windows.
 Varre uma ou várias redes a cada 60 s (ping paralelo + teste de portas TCP + tabela ARP),
 guarda tudo em **SQLite**, avisa pelo **Telegram** e mostra um **dashboard web** com
 métricas do servidor, saúde dos discos (S.M.A.R.T.), histórico de latência e **mapas** com
@@ -49,7 +49,11 @@ monitor-rede/
 │   ├── db.py                #   schema, migrações, consultas, limpeza
 │   ├── exportacao.py        #   geração de CSV/JSON/KML
 │   ├── geo.py               #   link do Google Maps, CSP dos tiles, cliente Nominatim
+│   ├── ajustes.py           #   tela de configurações (ajustes.json)
+│   ├── plataforma.py        #   diferenças entre Linux e Windows
+│   ├── primeira_config.py   #   configuração inicial da instalação
 │   └── constantes.py
+├── empacotar/deb · windows  # pacote .deb e instalador do Windows
 ├── dashboard/
 │   ├── api.py               # API + servidor web
 │   ├── index.html · app.js · style.css
@@ -64,67 +68,71 @@ monitor-rede/
 
 ---
 
-## 🚀 Instalação nova
+## 🚀 Instalação (Debian/Ubuntu)
 
 ```bash
-sudo apt install python3 iputils-ping iproute2 smartmontools
-sudo mkdir -p /opt/monitor-rede && sudo cp -r ./* ./.env.example ./.gitignore /opt/monitor-rede/
-cd /opt/monitor-rede
-
-# Usuário de sistema para a API (sem login, sem home)
-sudo useradd --system --no-create-home --shell /usr/sbin/nologin monitor
-
-# Configuração
-sudo cp .env.example .env
-sudo nano .env            # DASH_PASS (obrigatória), REDES, GATEWAY, BOT_TOKEN, CAMERA_USER...
-
-# Permissões: código do root, dados graváveis pelo grupo "monitor"
-sudo chown -R root:monitor /opt/monitor-rede
-sudo chmod 2770 /opt/monitor-rede            # setgid: arquivos novos herdam o grupo
-sudo chmod 640 /opt/monitor-rede/.env
-
-# Serviços
-sudo cp agente_rede.service dashboard_api.service /etc/systemd/system/
-sudo systemctl daemon-reload
-sudo systemctl enable --now agente_rede dashboard_api
+./empacotar/deb/construir.sh                       # gera dist/monitor-rede_<versão>_all.deb
+sudo apt install ./dist/monitor-rede_*_all.deb     # no servidor
+sudo grep ^DASH_ /etc/monitor-rede/monitor-rede.env    # usuário e senha do painel
 ```
 
-Acesse `http://IP-DO-SERVIDOR:8081` e entre com `DASH_USER` / `DASH_PASS`.
+A primeira instalação detecta a rede local, gera uma senha aleatória e liga os serviços.
+Acesse `http://IP-DO-SERVIDOR:8081`. Confira `REDES` e `GATEWAY`, preencha Telegram e câmeras em
+`/etc/monitor-rede/monitor-rede.env` e aplique com
+`sudo systemctl restart monitor-rede-agente monitor-rede-painel`.
 
-## 🔄 Atualizando a versão anterior
+| Onde | O quê |
+|------|-------|
+| `/usr/lib/monitor-rede` | Código (só o root altera) |
+| `/etc/monitor-rede/monitor-rede.env` | Configuração e senhas (`.env` neste README) |
+| `/var/lib/monitor-rede` | Banco e plantas: a única pasta que os serviços gravam |
 
-O banco atual é **migrado automaticamente** (colunas novas, tabelas do mapa, modo WAL,
-renomeação `atribuidos_criticos → atributos_criticos`). Nada é apagado.
+- **Comandos:** `sudo monitor-rede` (igual ao `rede_cli.py`), `sudo monitor-rede exportar ...` (igual ao `exportar.py`).
+- **Logs:** `journalctl -u monitor-rede-agente -u monitor-rede-painel`
+- **Atualizar:** instale o `.deb` novo por cima; configuração e dados são mantidos.
+- **Remover:** `apt remove` mantém configuração e dados; `apt purge` **apaga tudo**.
 
-Na versão 2.1 (mapa geográfico) a migração também: marca os mapas existentes como
-`tipo='planta'`, troca a chave de `mapa_pontos` de `ip` para `(ip, mapa_id)` — a mesma câmera
-pode ficar na planta **e** no mapa geográfico — copiando os pontos numa transação, e cria a
-tabela `cache_geocodificacao`. Rodar de novo não altera nada. Copie também a pasta
-`dashboard/vendor/` e libere saída HTTPS do servidor para `nominatim.openstreetmap.org`
-(só a busca de endereço passa pelo servidor; os tiles vão direto do navegador ao OSM).
+## 🪟 Instalação (Windows 10/11 ou Server 2016+, 64 bits)
+
+Execute `MonitorRede-<versão>-instalador.exe`, escolha a senha do painel e pronto: a rede é detectada, os
+dois serviços sobem e o painel abre em `http://localhost:8081` (usuário `admin`). O resto se configura no ⚙️.
+
+| Onde | O quê |
+|------|-------|
+| `C:\Program Files\MonitorRede` | Programa |
+| `C:\ProgramData\MonitorRede\config` | Configuração inicial (`monitor-rede.env`) |
+| `C:\ProgramData\MonitorRede\dados` | Banco, plantas, `ajustes.json` e `logs` |
+
+- **Serviços:** `MonitorRedeAgente` (conta do sistema) e `MonitorRedePainel` (conta limitada, só grava em `dados`).
+- **Comandos** (terminal como administrador, na pasta do programa): `MonitorRede.exe consultar`, `exportar`, `reiniciar`, `parar`, `iniciar`.
+- **Firewall:** libera o painel só para redes privadas e Tailscale.
+- **Saúde dos discos:** instale o [smartmontools](https://www.smartmontools.org/) na pasta padrão; sem ele, o resto funciona.
+- **Atualizar:** execute o instalador novo. **Remover:** pelo Windows; a pasta em `ProgramData` fica (apague-a para remover tudo).
+- **Aviso do SmartScreen:** o instalador não é assinado; clique em "Mais informações" → "Executar assim mesmo".
+- **Energia:** desative a suspensão do computador, senão o monitoramento para junto.
+
+**Gerar o instalador:** o GitHub Actions (`.github/workflows/pacotes.yml`) testa e gera o `.deb` e o `.exe` a cada
+push; baixe em *Actions → execução → Artifacts*. À mão, num Windows com Python 3.12 e Inno Setup 6:
+
+```bat
+pip install pyinstaller
+pyinstaller --noconfirm empacotar/windows/MonitorRede.spec
+iscc /DVersao=2.4.0 empacotar\windows\instalador.iss
+```
+
+## 🔄 Vindo da instalação manual em `/opt`
 
 ```bash
-sudo systemctl stop agente_rede dashboard_api
-sudo cp /opt/monitor-rede/rede_monitor.db ~/rede_monitor.db.backup   # backup antes!
-
-# Copie os arquivos novos por cima (mantenha .env e rede_monitor.db)
-sudo cp -r agente_rede.py rede_cli.py exportar.py monitor dashboard tests \
-           .env.example .gitignore requirements.txt README.md *.service /opt/monitor-rede/
-sudo rm -rf /opt/monitor-rede/dashboard/style.css.bak /opt/monitor-rede/__pycache__ \
-            /opt/monitor-rede/dashboard/__pycache__
-
-# Acrescente ao .env (veja .env.example):  DASH_PASS, REDES, CAMERA_USER/CAMERA_PASS,
-# FALHAS_PARA_OFFLINE, LEITURAS_INSTABILIDADE, PARTICOES
-sudo nano /opt/monitor-rede/.env
-
-# Usuário, permissões e serviços novos (passos da instalação acima)
-sudo useradd --system --no-create-home --shell /usr/sbin/nologin monitor
-sudo chown -R root:monitor /opt/monitor-rede && sudo chmod 2770 /opt/monitor-rede
-sudo chmod 660 /opt/monitor-rede/rede_monitor.db* && sudo chmod 640 /opt/monitor-rede/.env
-sudo cp /opt/monitor-rede/*.service /etc/systemd/system/ && sudo systemctl daemon-reload
-sudo systemctl start agente_rede dashboard_api
-sudo journalctl -u dashboard_api -n 20      # confira se subiu
+sudo apt install ./dist/monitor-rede_*_all.deb     # percebe a instalação antiga e não liga os serviços novos
+sudo monitor-rede migrar                           # ou: sudo monitor-rede migrar /outra/pasta
 ```
+
+O `migrar` copia `.env`, banco e plantas, desliga `agente_rede`/`dashboard_api` e liga os serviços do
+pacote. A pasta antiga fica intacta, e no fim ele mostra os comandos para voltar atrás. O banco é
+migrado automaticamente e nada é apagado. Se a senha do painel era a de exemplo, outra é gerada.
+
+A instalação manual deixava `/opt/monitor-rede` gravável pelo usuário da API, que assim podia trocar
+o código executado como root. O pacote corrige isso.
 
 > ⚠️ **Revogue o token antigo do Telegram** no @BotFather (`/revoke`) — ele estava escrito
 > no código da versão anterior. Coloque o novo token **só** no `.env`.
@@ -133,7 +141,13 @@ sudo journalctl -u dashboard_api -n 20      # confira se subiu
 
 ## ⚙️ Configuração
 
-Precedência: **argumento CLI > `.env` / ambiente > `config.json` > padrão**.
+**Pelo painel:** o botão ⚙️ no topo abre as configurações. O agente aplica as mudanças em segundos, sem
+reiniciar (exceto porta e endereço de escuta). Senhas salvas nunca são mostradas, e trocar o login
+exige a senha atual. O painel grava em `ajustes.json`, na pasta de dados, que **tem prioridade sobre o
+`.env`**: depois de salvar um campo no painel, mudá-lo no `.env` não tem efeito. Para voltar ao
+`.env` (por exemplo, se esquecer a senha), apague o `ajustes.json` e reinicie os serviços.
+
+Precedência: **argumento CLI > `ajustes.json` (painel) > `.env` / ambiente > `config.json` > padrão**.
 Todos os scripts leem a mesma configuração (`monitor/config.py`). Lista completa em `.env.example`.
 
 | Variável | Padrão | Descrição |
@@ -293,6 +307,7 @@ Todas as rotas exigem Basic Auth. POST/PUT/DELETE exigem também `X-Monitor: 1`.
 | POST | `/api/dispositivos` | Cria: `{"ip","nome","tipo","portas","snapshot_url",...}` |
 | PUT / DELETE | `/api/dispositivos/<ip>` | Edita (`nome, mac, tipo, portas, limite_latencia, silenciado, bloqueado, manual, snapshot_url, camera_usuario, camera_senha`) / remove |
 | GET | `/api/eventos?limite=50` | Últimos eventos (máx. 1000) |
+| GET / PUT | `/api/configuracoes` | Configurações do painel. PUT: `{"valores": {"INTERVALO": "30"}, "senha_atual": "..."}` |
 | GET | `/api/agente` | Sinal de vida do agente: `ativo`, `ultima_varredura`, `segundos` |
 | GET | `/api/metricas` · `/api/discos` · `/api/config` | Servidor, S.M.A.R.T., parâmetros |
 | GET | `/api/latencia?ip=<ip>&horas=<1-168>` | Série de latência + estatísticas |
@@ -370,7 +385,7 @@ Se o agente ficar cerca de 3 ciclos sem concluir uma varredura, o topo do dashbo
 ## 🧪 Testes
 
 ```bash
-cd /opt/monitor-rede && python3 -m unittest discover -s tests -v
+python3 -m unittest discover -s tests -v     # na pasta do projeto, Linux ou Windows
 ```
 
 Cobrem configuração, migração do banco antigo (inclusive a chave nova de `mapa_pontos`),

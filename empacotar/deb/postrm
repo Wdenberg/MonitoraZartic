@@ -1,0 +1,12 @@
+#!/bin/sh
+set -e
+if [ -d /run/systemd/system ]; then
+    systemctl --system daemon-reload >/dev/null || true
+fi
+# "remove" mantem configuracao e dados; "purge" apaga tudo
+if [ "$1" = purge ]; then
+    if [ -x /usr/bin/deb-systemd-helper ]; then
+        deb-systemd-helper purge monitor-rede-agente.service monitor-rede-painel.service >/dev/null || true
+    fi
+    rm -rf /etc/monitor-rede /var/lib/monitor-rede
+fi

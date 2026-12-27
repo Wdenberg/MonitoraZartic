@@ -1273,6 +1273,73 @@
     } catch (e) { mostrarToast("Erro: " + e.message, true); }
   }
 
+  // ----------------------------------------------------- configuracoes
+  var configOriginal = {};   // chave -> valor exibido ao abrir: so vai o que mudou
+
+  function campoConfig(c) {
+    var id = "cfg-" + c.chave;
+    var ajuda = c.ajuda ? '<small class="dica-campo">' + escapar(c.ajuda) + "</small>" : "";
+    if (c.tipo === "sim_nao") {
+      return '<div class="campo-form checkbox"><input type="checkbox" id="' + id + '" data-cfg="' + c.chave + '"' +
+        (c.valor === "1" ? " checked" : "") + '><label for="' + id + '">' + escapar(c.rotulo) + "</label></div>";
+    }
+    var atributos = c.tipo === "numero" ? ' type="number" step="any" min="' + c.min + '" max="' + c.max + '"'
+      : c.tipo === "segredo" ? ' type="password" autocomplete="new-password"' : ' type="text"';
+    return '<div class="campo-form"><label for="' + id + '">' + escapar(c.rotulo) + "</label><input" + atributos +
+      ' id="' + id + '" data-cfg="' + c.chave + '" value="' + escapar(c.valor || "") + '" placeholder="' +
+      (c.definido ? "•••••• (deixe vazio para manter)" : "") + '">' + ajuda +
+      (c.tipo === "segredo" && c.definido && c.chave !== "DASH_PASS"
+        ? '<label class="cfg-apagar"><input type="checkbox" data-apagar="' + c.chave + '"> Apagar o valor salvo</label>' : "") +
+      "</div>";
+  }
+
+  async function abrirConfiguracoes() {
+    var dados;
+    try { dados = await buscar("/api/configuracoes"); }
+    catch (e) { mostrarToast("Erro ao abrir as configurações: " + e.message, true); return; }
+    configOriginal = {};
+    porId("form-config").innerHTML = dados.grupos.map(function (g, i) {
+      g.campos.forEach(function (c) { configOriginal[c.chave] = c.tipo === "segredo" ? "" : c.valor; });
+      return '<details class="cfg-grupo"' + (i === 0 ? " open" : "") + "><summary>" + escapar(g.nome) + "</summary>" +
+        g.campos.map(campoConfig).join("") +
+        (g.campos.some(function (c) { return c.chave === "DASH_PASS"; })
+          ? '<div class="campo-form"><label for="cfg-senha-atual">Senha atual</label>' +
+            '<input type="password" id="cfg-senha-atual" autocomplete="current-password">' +
+            '<small class="dica-campo">Só para mudar o usuário ou a senha</small></div>' : "") + "</details>";
+    }).join("");
+    porId("config-msg").textContent = "";
+    porId("config-msg").classList.remove("erro");
+    porId("modal-config").classList.add("mostrar");
+  }
+
+  async function salvarConfiguracoes() {
+    var valores = {}, msg = porId("config-msg"), botao = porId("config-salvar");
+    porId("form-config").querySelectorAll("[data-cfg]").forEach(function (el) {
+      var chave = el.getAttribute("data-cfg");
+      var valor = el.type === "checkbox" ? (el.checked ? "1" : "0") : el.value;
+      if (valor !== configOriginal[chave]) valores[chave] = valor;
+    });
+    porId("form-config").querySelectorAll("[data-apagar]:checked").forEach(function (el) {
+      valores[el.getAttribute("data-apagar")] = "";
+    });
+    msg.classList.remove("erro");
+    if (!Object.keys(valores).length) { msg.textContent = "Nada foi alterado."; return; }
+    botao.disabled = true;
+    try {
+      var r = await enviar("PUT", "/api/configuracoes", { valores: valores, senha_atual: porId("cfg-senha-atual").value });
+      if (r.reiniciar) {
+        await abrirConfiguracoes();
+        msg.textContent = "Salvo. A porta e o endereço mudam quando o serviço do painel for reiniciado.";
+      } else {
+        msg.textContent = "Salvo. Recarregando...";
+        setTimeout(function () { window.location.reload(); }, 1000);
+      }
+    } catch (e) {
+      msg.textContent = e.message;
+      msg.classList.add("erro");
+    } finally { botao.disabled = false; }
+  }
+
   // -------------------------------------------------------------- ciclo
   // A cada 5 s so vao as metricas do servidor e o sinal do agente. A rede (dispositivos,
   // eventos, mapas, discos, latencia) e buscada quando ha varredura nova, depois de uma
@@ -1372,12 +1439,15 @@
     document.querySelectorAll("[data-fechar]").forEach(function (btn) {
       btn.addEventListener("click", function () { fecharModal(btn.getAttribute("data-fechar")); });
     });
-    ["modal-editar", "modal-camera", "modal-geo"].forEach(function (id) {
+    ["modal-editar", "modal-camera", "modal-geo", "modal-config"].forEach(function (id) {
       porId(id).addEventListener("click", function (e) { if (e.target === porId(id)) fecharModal(id); });
     });
     document.addEventListener("keydown", function (e) {
-      if (e.key === "Escape") { fecharModal("modal-editar"); fecharModal("modal-camera"); fecharModal("modal-geo"); }
+      if (e.key === "Escape") { fecharModal("modal-editar"); fecharModal("modal-camera"); fecharModal("modal-geo"); fecharModal("modal-config"); }
     });
+    porId("btn-config").addEventListener("click", abrirConfiguracoes);
+    porId("config-salvar").addEventListener("click", salvarConfiguracoes);
+    porId("form-config").addEventListener("submit", function (e) { e.preventDefault(); salvarConfiguracoes(); });
     porId("modal-salvar").addEventListener("click", salvarDispositivo);
     porId("modal-excluir").addEventListener("click", excluirDispositivo);
     porId("edit-tipo").addEventListener("change", atualizarGrupoCamera);

@@ -703,6 +703,7 @@ td.vazio, li.vazio {
 
 .campo-form input[type="text"],
 .campo-form input[type="password"],
+.campo-form input[type="number"],
 .campo-form select {
   width: 100%;
   padding: 8px 12px;
@@ -716,6 +717,7 @@ td.vazio, li.vazio {
 
 .campo-form input[type="text"]:focus,
 .campo-form input[type="password"]:focus,
+.campo-form input[type="number"]:focus,
 .campo-form select:focus {
   outline: none;
   border-color: var(--azul);
@@ -1148,4 +1150,18 @@ a.filtro-btn { display: inline-block; text-decoration: none; }
 }
 @media (max-width: 560px) {
   .marcador-geo .ponto-mapa { transform: translate(-50%, -12px); }
+}
+
+/* --- Configuracoes --- */
+.cfg-grupo { border: 1px solid var(--borda); border-radius: var(--raio-sm); padding: 0 12px; margin-bottom: 8px; }
+.cfg-grupo[open] { padding-bottom: 8px; }
+.cfg-grupo summary { cursor: pointer; padding: 10px 0; font-weight: 600; }
+.cfg-apagar { display: flex; align-items: center; gap: 6px; margin-top: 4px; font-size: 0.75rem; }
+/* Botoes sempre visiveis em janelas compridas */
+.modal-rodape { position: sticky; bottom: 0; z-index: 2; background: var(--superficie); }
+.dica-campo.espaco { margin-top: 0; }
+/* Tema claro: os campos usavam o fundo azul-escuro do tema escuro */
+.claro .campo-form input:not([type="checkbox"]), .claro .campo-form select,
+.claro #busca-dispositivo, .claro #select-latencia-ip {
+  background: #fff; border-color: rgba(100, 116, 139, 0.45);
 }

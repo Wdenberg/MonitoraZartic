@@ -12,6 +12,7 @@ import os
 import shutil
 import socket
 import sqlite3
+import struct
 import sys
 import tempfile
 import threading
@@ -28,7 +29,7 @@ RAIZ = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, RAIZ)
 
 from monitor import config as mconfig  # noqa: E402
-from monitor import db, exportacao, geo  # noqa: E402
+from monitor import ajustes, db, exportacao, geo, plataforma, primeira_config  # noqa: E402
 import agente_rede  # noqa: E402
 
 PNG_1PX = base64.b64decode(
@@ -107,6 +108,48 @@ class TesteConfig(unittest.TestCase):
         cfg = mconfig.carregar_config(ler_env=False, caminho_json="/nao/existe")
         self.assertTrue(any("Nenhuma rede valida" in a for a in cfg.avisos))
 
+    def test_ajustes_do_painel(self):
+        pasta = tempfile.mkdtemp()
+        os.environ.update({"BASE_DIR": pasta, "INTERVALO": "45", "BOT_TOKEN": "do-env", "GATEWAY": "10.0.0.1"})
+        cfg = mconfig.carregar_config(ler_env=False)
+        self.assertIsNone(cfg.versao_ajustes())
+        ajustes.salvar(cfg, ajustes.validar({"INTERVALO": "30", "BOT_TOKEN": "", "SEGUIR_MAC": False}))
+        ajustes.salvar(cfg, ajustes.validar({"LIMITE_LATENCIA": "99.5"}))       # soma, nao substitui
+        if not plataforma.WINDOWS:
+            self.assertEqual(os.stat(cfg.caminho_ajustes).st_mode & 0o777, 0o600)
+        self.assertEqual(os.listdir(pasta), ["ajustes.json"])
+        cfg.recarregar()
+        self.assertEqual((cfg.intervalo, cfg.bot_token, cfg.seguir_mac, cfg.limite_latencia, cfg.gateway),
+                         (30, "", False, 99.5, "10.0.0.1"))
+        self.assertEqual(mconfig.carregar_config(cli={"INTERVALO": 7}, ler_env=False).intervalo, 7)
+        with open(cfg.caminho_ajustes, "w") as f:
+            json.dump({"DB_PATH": "/etc/x", "BASE_DIR": "/etc", "INTERVALO": "20"}, f)
+        cfg.recarregar()
+        self.assertEqual((cfg.db_path, cfg.base_dir, cfg.intervalo), ("", pasta, 20))
+        with open(cfg.caminho_ajustes, "w") as f:
+            f.write("{quebrado")
+        cfg.recarregar()
+        self.assertEqual(cfg.intervalo, 45)
+        self.assertTrue(any("ajustes.json" in a for a in cfg.avisos))
+
+    def test_ajustes_cobrem_o_env_e_ida_e_volta(self):
+        self.assertEqual(set(mconfig.CAMPOS) - set(ajustes.CAMPOS), set(mconfig.SO_NO_ENV))
+        original = mconfig.Config(mapa_centro_padrao=(-8.5, -34.0), dispositivos_conhecidos={"10.0.0.1": "A"},
+                                  internet_alvos=[])
+        for chave, (atributo, conversor) in mconfig.CAMPOS.items():
+            valor = getattr(original, atributo)
+            texto = ajustes.como_texto(chave, valor)
+            if chave in ajustes.CAMPOS and texto:
+                self.assertEqual(conversor(ajustes.validar({chave: texto})[chave]), valor, chave)
+
+    def test_ajustes_invalidos(self):
+        for chave, valor in (("INTERVALO", "1"), ("INTERVALO", ""), ("INTERVALO", "abc"), ("LIMITE_LATENCIA", "nan"),
+                             ("REDES", "10.0.0.0/33"), ("REDES", ""), ("GATEWAY", "-f"), ("PORTA", "70000"),
+                             ("DISPOSITIVOS_CONHECIDOS", "10.0.0.1"), ("DASH_USER", "a:b"), ("CHAT_ID", "1\n2"),
+                             ("SNAPSHOT_URL_PADRAO", "file:///etc/passwd"), ("DB_PATH", "/x"), ("NADA", "1")):
+            with self.assertRaises(ajustes.ErroAjuste, msg=chave):
+                ajustes.validar({chave: valor})
+
     def test_internet_alvos_e_proxy(self):
         def carregar(**env):
             limpar_env()
@@ -177,6 +220,27 @@ class TesteBanco(unittest.TestCase):
         self.assertEqual(r1["estatisticas"]["quantidade"], 1)
         self.assertEqual(r3["estatisticas"]["quantidade"], 2)
         self.assertEqual(r3["estatisticas"]["max"], 9.0)
+
+    @unittest.skipIf(plataforma.WINDOWS, "permissoes POSIX")
+    def test_banco_novo_gravavel_pelo_grupo(self):
+        anterior = os.umask(0o007)
+        try:
+            caminho = os.path.join(self.pasta, "novo.db")
+            conn = db.conectar(caminho)
+            db.inicializar(conn)
+            for sufixo in ("", "-wal", "-shm"):
+                self.assertEqual(os.stat(caminho + sufixo).st_mode & 0o777, 0o660, sufixo)
+            conn.close()
+        finally:
+            os.umask(anterior)
+
+    def test_segunda_conexao_nao_solta_as_travas(self):
+        # Abrir/fechar o arquivo por fora do SQLite cancelaria as travas do processo, e
+        # outro processo apagaria o -wal em uso (perda de dados)
+        # (acontece no SQLite 3.40 do Debian 12, nao no 3.53: por isso confere a chamada).
+        with mock.patch.object(db.os, "close") as fechar:
+            db.conectar(self.caminho).close()
+        fechar.assert_not_called()
 
     def test_estado_agente(self):
         self.assertEqual(db.estado_agente(self.conn),
@@ -520,6 +584,93 @@ class TesteHisterese(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
+class TestePlataforma(unittest.TestCase):
+    def test_ping_local(self):
+        online, latencia = plataforma.ping("127.0.0.1")
+        self.assertTrue(online)
+        self.assertGreaterEqual(latencia, 0)
+        self.assertEqual(plataforma.ping("nome.invalido."), (False, 0.0))
+
+    def test_arp_metricas_e_discos(self):
+        self.assertIsInstance(plataforma.tabela_arp(), dict)
+        total, ocioso = plataforma.tempos_cpu()
+        self.assertGreaterEqual(total, ocioso)
+        total, livre, disponivel = plataforma.memoria()
+        self.assertGreater(total, disponivel)
+        self.assertGreater(disponivel, 0)
+        self.assertGreater(plataforma.uptime(), 0)
+        self.assertGreater(plataforma.uso_disco(plataforma.particoes_padrao()[0])[0], 0)
+        self.assertIsInstance(plataforma.listar_discos(), list)
+
+    def test_tabela_arp_do_windows(self):
+        def linha(ip, mac, tipo, tamanho=6):
+            return struct.pack("<LL8s4sL", 7, tamanho, bytes.fromhex(mac), socket.inet_aton(ip), tipo)
+        bruto = struct.pack("<L", 5) + linha("192.168.1.5", "aabbcc000001", 3) \
+            + linha("192.168.1.6", "aabbcc000002", 2) + linha("192.168.1.255", "ffffffffffff", 4) \
+            + linha("224.0.0.22", "01005e000016", 4) + linha("192.168.1.7", "000000000000", 3)
+        self.assertEqual(plataforma.interpretar_tabela_ip(bruto), {"192.168.1.5": "AA:BB:CC:00:00:01"})
+
+    def test_banco_em_pasta_com_caracteres_especiais(self):
+        caminho = os.path.join(tempfile.mkdtemp(), "São João #1 50%", "b.db")
+        conn = db.conectar(caminho)
+        db.inicializar(conn, {"10.0.0.1": "R"})
+        leitura = db.conectar(caminho, somente_leitura=True)
+        self.assertEqual(len(db.listar_dispositivos(leitura)), 1)
+        leitura.close()
+        conn.close()
+
+
+    @unittest.skipUnless(plataforma.WINDOWS, "so no Windows")
+    def test_conta_do_servico_no_windows(self):
+        sys.path.insert(0, os.path.join(RAIZ, "empacotar", "windows"))
+        self.addCleanup(sys.path.pop, 0)
+        import instalacao
+        self.assertEqual(instalacao.sid_do_servico("TrustedInstaller"),   # valor publico e fixo
+                         "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464")
+        caminho = os.path.join(tempfile.mkdtemp(), "s.txt")
+        for senha, serve in (("curta", False), (" espacos nas pontas", False), ("boa-senha-1", True), ("", None)):
+            with open(caminho, "w", encoding="utf-8-sig") as f:
+                f.write(senha + "\r\n")
+            if serve is False:
+                self.assertRaises(ValueError, instalacao.ler_senha, caminho)
+            else:
+                self.assertEqual(instalacao.ler_senha(caminho), senha or None)
+
+
+# ---------------------------------------------------------------------------
+class TestePrimeiraConfig(unittest.TestCase):
+    def _detectar(self, ip, prefixo, gateway):
+        return primeira_config.detectar_rede(lambda: plataforma.escolher_endereco([(ip, prefixo)], gateway))
+
+    def test_detecta_rede(self):
+        self.assertEqual(self._detectar("192.168.7.3", "24", "192.168.7.1"),
+                         {"REDES": "192.168.7.0/24", "GATEWAY": "192.168.7.1", "SERVIDOR": "192.168.7.3"})
+        self.assertEqual(self._detectar("192.168.7.3", "255.255.255.0", "192.168.7.1")["REDES"], "192.168.7.0/24")
+        self.assertEqual(self._detectar("10.1.2.3", "8", "10.0.0.1")["REDES"], "10.1.2.0/24")
+        self.assertEqual(self._detectar("10.1.2.3", "24", "192.168.0.1"), {})
+        self.assertEqual(primeira_config.detectar_rede(lambda: None), {})
+
+    def test_config_gerada_e_lida_de_volta(self):
+        limpar_env()
+        self.addCleanup(limpar_env)
+        pasta = tempfile.mkdtemp()
+        caminho = os.path.join(pasta, "c.env")
+        with open(caminho, "w", encoding="utf-8") as f:
+            f.write(primeira_config.gerar(os.path.join(RAIZ, ".env.example"), pasta, "senha#com espaço"))
+        mconfig._carregar_dotenv_simples(caminho)
+        cfg = mconfig.carregar_config(ler_env=False)
+        self.assertEqual((cfg.base_dir, cfg.dash_pass, cfg.avisos), (pasta, "senha#com espaço", []))
+
+    def test_preenche_modelo(self):
+        with open(os.path.join(RAIZ, ".env.example"), encoding="utf-8") as f:
+            texto = primeira_config.aplicar(f.read(), {"DASH_PASS": r"a\1b", "DB_PATH": "", "NOVA": "x"})
+        linhas = texto.splitlines()
+        self.assertEqual([l for l in linhas if l.startswith("DASH_PASS")], [r"DASH_PASS=a\1b"])
+        self.assertIn("DB_PATH=", linhas)
+        self.assertEqual(linhas[-1], "NOVA=x")
+
+
+# ---------------------------------------------------------------------------
 class TesteFilaTelegram(unittest.TestCase):
     def setUp(self):
         self.caminho = os.path.join(tempfile.mkdtemp(), "f.db")
@@ -561,6 +712,23 @@ class TesteFilaTelegram(unittest.TestCase):
         self.assertEqual(self.processar(self.notificador()), 0)    # "agente reiniciado"
         self.assertEqual(self.enviadas, ["GATEWAY_CAIU\n\nSAIU"])
         self.assertEqual(db.fila_telegram_listar(self.conn), [])
+
+    def test_ajuste_do_painel_liga_o_telegram_e_troca_o_gateway(self):
+        limpar_env()
+        os.environ["BASE_DIR"] = os.path.dirname(self.caminho)
+        self.addCleanup(limpar_env)
+        cfg = mconfig.carregar_config(ler_env=False)
+        with mock.patch.object(agente_rede.threading, "Thread") as thread:
+            notif = agente_rede.NotificadorTelegram("", "", True, self.caminho)
+            self.assertFalse(notif.ativo)
+            estado = agente_rede.EstadoAgente()
+            estado.gateway_online = True
+            ajustes.salvar(cfg, {"BOT_TOKEN": "T", "CHAT_ID": "9", "GATEWAY": "10.0.0.9"})
+            agente_rede.aplicar_ajustes(cfg, estado, notif)
+            agente_rede.aplicar_ajustes(cfg, estado, notif)
+            self.assertEqual(thread.call_count, 1)
+        self.assertTrue(notif.ativo)
+        self.assertEqual((notif.bot_token, cfg.gateway, estado.gateway_online), ("T", "10.0.0.9", None))
 
     def test_respeita_retry_after(self):
         notif = self.notificador()
@@ -914,6 +1082,52 @@ class TesteApi(unittest.TestCase):
                     s.close()
                 servidor.shutdown()
                 servidor.server_close()
+
+    def _limpar_ajustes(self):
+        if os.path.exists(self.api.CFG.caminho_ajustes):
+            os.remove(self.api.CFG.caminho_ajustes)
+        self.api.CFG.recarregar()
+
+    def test_configuracoes_pelo_painel(self):
+        self.addCleanup(self._limpar_ajustes)
+        rota = "/api/configuracoes"
+        self.assertEqual(self.req("GET", rota, auth=False)[0], 401)
+        self.assertEqual(self.req("PUT", rota, {"valores": {"INTERVALO": "30"}}, csrf=False)[0], 403)
+        codigo, corpo, _ = self.req("GET", rota)
+        self.assertEqual(codigo, 200)
+        self.assertNotIn(b"senha-de-teste-123", corpo)
+        self.assertNotIn(b"cam123", corpo)
+        codigo, corpo, _ = self.req("PUT", rota, {"valores": {"INTERVALO": "30", "MAPA_TILE_URL":
+                                                              "https://mapas.exemplo.com/{z}/{x}/{y}.png"}})
+        self.assertEqual((codigo, json.loads(corpo)["reiniciar"]), (200, False))
+        self.assertEqual(self.api.CFG.intervalo, 30)
+        self.assertIn("mapas.exemplo.com", self.req("GET", "/")[2]["Content-Security-Policy"])
+        # um campo invalido: nada e salvo
+        self.assertEqual(self.req("PUT", rota, {"valores": {"INTERVALO": "50", "REDES": "x"}})[0], 400)
+        self.assertEqual(self.api.CFG.intervalo, 30)
+        ocupada = self.camera.server_address[1]
+        self.assertEqual(self.req("PUT", rota, {"valores": {"PORTA": str(ocupada)}})[0], 400)
+        self.assertEqual(self.req("PUT", rota, {"valores": {"HOST_BIND": "203.0.113.7"}})[0], 400)
+
+    def test_trocar_senha_pelo_painel(self):
+        self.addCleanup(self._limpar_ajustes)
+        rota, nova = "/api/configuracoes", {"DASH_PASS": "outra-senha-456"}
+        self.assertEqual(self.req("PUT", rota, {"valores": nova})[0], 403)
+        self.assertEqual(self.req("PUT", rota, {"valores": nova, "senha_atual": "errada"})[0], 403)
+        self.assertEqual(self.req("PUT", rota, {"valores": {"DASH_PASS": "curta"},
+                                                "senha_atual": "senha-de-teste-123"})[0], 400)
+        self.assertEqual(self.req("PUT", rota, {"valores": nova, "senha_atual": "senha-de-teste-123"})[0], 200)
+        self.assertEqual(self.req("GET", rota)[0], 401)
+        self.assertEqual(self.req("GET", rota, senha="outra-senha-456")[0], 200)
+
+    def test_arquivos_estaticos(self):
+        for caminho, tipo in (("/", "text/html"), ("/app.js", "application/javascript"),
+                              ("/vendor/leaflet/leaflet.css", "text/css")):
+            codigo, _, cabecalhos = self.req("GET", caminho)
+            self.assertEqual((codigo, cabecalhos["Content-Type"]), (200, tipo + "; charset=utf-8"))
+        for caminho in ("/api.py", "/api.PY", "/../monitor/config.py", "/%2e%2e/README.md", "/..%5cREADME.md",
+                        "/C:/Windows/win.ini", "/C:api.py", "/api.py::$DATA", "/vendor/../api.py", "/.env", "/vendor"):
+            self.assertEqual(self.req("GET", caminho)[0], 404, caminho)
 
     def test_agente_sinal_de_vida(self):
         self.assertEqual(self.req("GET", "/api/agente", auth=False)[0], 401)

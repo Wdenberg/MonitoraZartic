@@ -22,21 +22,18 @@ Execucao: python3 /opt/monitor-rede/agente_rede.py [--help]
 
 import argparse
 import concurrent.futures
-import glob
 import html
 import json
 import platform
-import re
 import socket
 import sqlite3
-import subprocess
 import threading
 import time
 import urllib.error
 import urllib.request
 
 from monitor import config as mconfig
-from monitor import db
+from monitor import db, plataforma
 from monitor.constantes import ICONE_EVENTO, ICONE_PADRAO
 
 
@@ -70,15 +67,22 @@ class NotificadorTelegram:
     ESPERA_MAX = 120             # teto do intervalo entre tentativas (s)
 
     def __init__(self, bot_token, chat_id, ativo=True, caminho_banco=None):
-        self.bot_token = bot_token
-        self.chat_id = chat_id
         self.caminho_banco = caminho_banco
-        self.ativo = bool(ativo and bot_token and chat_id and caminho_banco)
         self._acordar = threading.Event()
         self._falhas = 0
         self._uma_por_vez = False
-        if self.ativo:
-            threading.Thread(target=self._trabalhar, name="telegram", daemon=True).start()
+        self._thread = None
+        self.configurar(bot_token, chat_id, ativo)
+
+    def configurar(self, bot_token, chat_id, ativo=True):
+        """Tambem usado quando o painel muda as configuracoes com o agente no ar."""
+        self.bot_token = bot_token
+        self.chat_id = chat_id
+        self.ativo = bool(ativo and bot_token and chat_id and self.caminho_banco)
+        if self.ativo and self._thread is None:
+            self._thread = threading.Thread(target=self._trabalhar, name="telegram", daemon=True)
+            self._thread.start()
+        self._acordar.set()
 
     def enviar(self, mensagem_html):
         if not self.ativo:
@@ -126,7 +130,7 @@ class NotificadorTelegram:
 
     def enviar_pendentes(self, conn):
         """Envia ate esvaziar a fila (devolve 0) ou falhar (segundos ate tentar de novo)."""
-        while True:
+        while self.ativo:
             ids, texto = self._proximo_lote(conn)
             if not ids:
                 return 0
@@ -142,6 +146,7 @@ class NotificadorTelegram:
                 log("[Telegram] Mensagem recusada pelo Telegram - descartada")
             self._uma_por_vez = False
             db.fila_telegram_remover(conn, ids)
+        return 0
 
     def _postar(self, texto):
         """Uma tentativa. Devolve (resultado, espera): "ok", "falha" (tentar de novo)
@@ -203,8 +208,7 @@ def registrar_evento(conn, notificador, tipo, ip, descricao, notificar=True):
 def _smartctl_json(dispositivo):
     """Executa 'smartctl -j -a <dispositivo>' e retorna o dict JSON (ou None)."""
     try:
-        processo = subprocess.run(["smartctl", "-j", "-a", dispositivo],
-                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20)
+        processo = plataforma.executar([plataforma.caminho_smartctl(), "-j", "-a", dispositivo], 20)
     except FileNotFoundError:
         log("[SMART] smartctl nao instalado (apt install smartmontools)")
         return None
@@ -328,10 +332,8 @@ def _extrair_dados_smart(dados, dispositivo):
 
 
 def coletar_smart():
-    candidatos = sorted(set(glob.glob("/dev/sd[a-z]") + glob.glob("/dev/nvme[0-9]")
-                            + glob.glob("/dev/nvme[0-9][0-9]")))
     snapshots = []
-    for dispositivo in candidatos:
+    for dispositivo in plataforma.listar_discos():
         dados = _smartctl_json(dispositivo)
         if dados:
             snapshots.append(_extrair_dados_smart(dados, dispositivo))
@@ -427,22 +429,9 @@ class MonitorSmart:
 # Coleta de rede
 # ---------------------------------------------------------------------------
 
-_RE_PING = re.compile(r"time[=<>]\s*([0-9]+(?:\.[0-9]+)?)\s*ms")
-_RE_ARP = re.compile(r"^(\d{1,3}(?:\.\d{1,3}){3})\s+dev\s+\S+\s+lladdr\s+"
-                     r"([0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){5})")
-
-
 def ping_ip(ip):
     """Retorna (ip, online, latencia_ms)."""
-    try:
-        processo = subprocess.run(["ping", "-c", "1", "-W", "1", "-n", ip],
-                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=5)
-    except Exception:
-        return (ip, False, 0.0)
-    if processo.returncode != 0:
-        return (ip, False, 0.0)
-    encontrado = _RE_PING.search(processo.stdout.decode("utf-8", errors="replace"))
-    return (ip, True, float(encontrado.group(1)) if encontrado else 0.0)
+    return (ip,) + plataforma.ping(ip)
 
 
 def testar_portas(ip, portas, timeout=2.0):
@@ -475,19 +464,12 @@ def verificar_ip(ip, portas):
 
 
 def ler_arp():
-    """Le a tabela ARP via 'ip neigh'. Retorna {ip: MAC}."""
-    macs = {}
+    """Le a tabela ARP do sistema. Retorna {ip: MAC}."""
     try:
-        processo = subprocess.run(["ip", "neigh"], stdout=subprocess.PIPE,
-                                  stderr=subprocess.PIPE, timeout=10)
+        return plataforma.tabela_arp()
     except Exception as erro:
-        log("[ARP] Nao foi possivel executar 'ip neigh': %s" % erro)
-        return macs
-    for linha in processo.stdout.decode("utf-8", errors="replace").splitlines():
-        encontrado = _RE_ARP.match(linha.strip())
-        if encontrado:
-            macs[encontrado.group(1)] = encontrado.group(2).upper()
-    return macs
+        log("[ARP] Nao foi possivel ler a tabela ARP: %s" % erro)
+        return {}
 
 
 class EstadoAgente:
@@ -785,6 +767,18 @@ def executar_ciclo(conn, cfg, estado, notificador, primeira):
         return False
 
 
+def aplicar_ajustes(cfg, estado, notificador):
+    """Recarrega a configuracao depois de uma mudanca feita no painel."""
+    gateway = cfg.gateway
+    cfg.recarregar()
+    for aviso in cfg.avisos:
+        log("[CONFIG] %s" % aviso)
+    notificador.configurar(cfg.bot_token, cfg.chat_id, cfg.telegram_ativo)
+    if cfg.gateway != gateway:   # o estado guardado era do gateway anterior
+        estado.gateway_online, estado.gateway_caiu = None, False
+    log("[CONFIG] Configuracoes alteradas no painel foram aplicadas")
+
+
 def _ip_valido(texto):
     try:
         socket.inet_aton(texto)
@@ -857,8 +851,12 @@ def main():
     estado = EstadoAgente()
     primeira = True
     ultima_limpeza = 0.0
+    versao = cfg.versao_ajustes()
     while True:
         inicio = time.monotonic()
+        if cfg.versao_ajustes() != versao:
+            versao = cfg.versao_ajustes()
+            aplicar_ajustes(cfg, estado, notificador)
         if time.time() - ultima_limpeza > 3600:
             try:
                 removidos = db.limpar_antigos(conn, cfg.retencao_dias, cfg.retencao_smart_dias,
@@ -871,8 +869,11 @@ def main():
             ultima_limpeza = time.time()
         if executar_ciclo(conn, cfg, estado, notificador, primeira):
             primeira = False
-        # Intervalo medido do inicio ao inicio (a varredura nao "empurra" o relogio)
-        time.sleep(max(1.0, cfg.intervalo - (time.monotonic() - inicio)))
+        # Intervalo medido do inicio ao inicio (a varredura nao "empurra" o relogio);
+        # interrompido se o painel salvar uma configuracao
+        fim = max(time.monotonic() + 1.0, inicio + cfg.intervalo)
+        while time.monotonic() < fim and cfg.versao_ajustes() == versao:
+            time.sleep(max(0.0, min(1.0, fim - time.monotonic())))
 
 
 if __name__ == "__main__":
