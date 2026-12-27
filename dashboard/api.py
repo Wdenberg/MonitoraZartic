@@ -12,6 +12,7 @@ Endpoints (GET):
     /api/dispositivos              lista de dispositivos
     /api/dispositivos/<ip>         um dispositivo
     /api/eventos?limite=N          ultimos eventos (padrao 50, max 1000)
+    /api/agente                    sinal de vida do agente (ultima varredura)
     /api/metricas                  CPU, memoria, armazenamento, uptime
     /api/discos                    ultimo estado S.M.A.R.T. por disco
     /api/latencia?ip=&horas=       serie de latencia (1 a 168 h)
@@ -61,6 +62,7 @@ PASTA_ESTATICA = os.path.dirname(os.path.abspath(__file__))
 CFG = mconfig.carregar_config()
 
 MAX_CORPO_JSON = 64 * 1024
+SENHAS_DE_EXEMPLO = ("troque-por-uma-senha-forte",)   # publicada no .env.example antigo
 MAX_IMAGEM_PLANTA = 15 * 1024 * 1024
 MAX_SNAPSHOT = 8 * 1024 * 1024
 RE_MAC = re.compile(r"^([0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}$")
@@ -136,6 +138,27 @@ class ControleLogin:
 
 
 CONTROLE_LOGIN = ControleLogin()
+
+
+def ip_do_cliente(ip_conexao, encaminhado, proxies):
+    """IP real do cliente. X-Forwarded-For so vale se a conexao vier de um proxy
+    confiavel; usa o ultimo endereco (o que o proxy acrescentou), pois os
+    anteriores podem ter sido forjados pelo cliente."""
+    if ip_conexao not in proxies or not encaminhado:
+        return ip_conexao
+    try:
+        return str(ipaddress.ip_address(encaminhado.split(",")[-1].strip()))
+    except ValueError:
+        return ip_conexao
+
+
+def erro_senha(senha):
+    """Motivo para recusar a DASH_PASS, ou None se for aceitavel."""
+    if not senha or len(senha) < 8:
+        return "Defina DASH_PASS no .env (minimo 8 caracteres) antes de iniciar a API."
+    if senha in SENHAS_DE_EXEMPLO:
+        return "DASH_PASS ainda e a senha de exemplo (publica). Troque-a no .env."
+    return None
 
 
 def credenciais_validas(cabecalho):
@@ -411,8 +434,17 @@ def tipo_imagem(corpo):
 class Manipulador(BaseHTTPRequestHandler):
     server_version = "MonitorRede/2.0"
     sys_version = ""
+    timeout = 30   # segundos sem receber/enviar nada: encerra a conexao
 
     # -- utilitarios -----------------------------------------------------
+    def ip_cliente(self):
+        cabecalhos = getattr(self, "headers", None)   # ausente se a requisicao for invalida
+        encaminhado = ",".join(cabecalhos.get_all("X-Forwarded-For") or []) if cabecalhos else ""
+        return ip_do_cliente(self.client_address[0], encaminhado, CFG.proxy_confiavel)
+
+    def address_string(self):
+        return self.ip_cliente()
+
     def log_message(self, formato, *argumentos):
         print("[%s] %s - %s" % (db.agora(), self.address_string(), formato % argumentos), flush=True)
 
@@ -441,6 +473,8 @@ class Manipulador(BaseHTTPRequestHandler):
             tamanho = int(self.headers.get("Content-Length") or 0)
         except ValueError:
             raise ErroHttp(400, "Content-Length invalido")
+        if tamanho < 0:
+            raise ErroHttp(400, "Content-Length invalido")
         if tamanho > maximo:
             raise ErroHttp(413, "Corpo muito grande (max %d bytes)" % maximo)
         return self.rfile.read(tamanho) if tamanho else b""
@@ -455,7 +489,7 @@ class Manipulador(BaseHTTPRequestHandler):
             raise ErroHttp(400, "JSON invalido")
 
     def autenticar(self):
-        ip = self.client_address[0]
+        ip = self.ip_cliente()
         if CONTROLE_LOGIN.bloqueado(ip):
             self.enviar_json({"erro": "muitas tentativas; aguarde alguns minutos"}, 429)
             return False
@@ -534,7 +568,7 @@ class Manipulador(BaseHTTPRequestHandler):
             return self.enviar_json({
                 "limite_latencia": CFG.limite_latencia, "redes": CFG.redes,
                 "servidor": CFG.servidor, "gateway": CFG.gateway,
-                "falhas_para_offline": CFG.falhas_para_offline,
+                "falhas_para_offline": CFG.falhas_para_offline, "intervalo": CFG.intervalo,
                 "tipos": [t for t in db.TIPOS_DISPOSITIVO if t],
                 "snapshot_url_padrao": CFG.snapshot_url_padrao,
                 "camera_credencial_padrao": bool(CFG.camera_user),
@@ -560,6 +594,8 @@ class Manipulador(BaseHTTPRequestHandler):
                 if dispositivo is None:
                     raise ErroHttp(404, "dispositivo nao encontrado")
                 return self.enviar_json(dispositivo)
+            if caminho == "/api/agente":
+                return self.enviar_json(db.estado_agente(conn))
             if caminho == "/api/eventos":
                 limite = self._int(parametros, "limite", 50, 1, 1000)
                 return self.enviar_json(db.listar_eventos(conn, limite))
@@ -879,12 +915,43 @@ class Manipulador(BaseHTTPRequestHandler):
         raise ErroHttp(404, "endpoint nao encontrado")
 
 
+class Servidor(ThreadingHTTPServer):
+    """Uma thread por conexao, com teto: o excedente e recusado na hora."""
+    daemon_threads = True
+    MAX_CONEXOES = 64
+
+    def __init__(self, *args, **kwargs):
+        self._vagas = threading.BoundedSemaphore(self.MAX_CONEXOES)
+        self._ultimo_aviso = 0.0
+        super().__init__(*args, **kwargs)
+
+    def process_request(self, request, client_address):
+        if not self._vagas.acquire(blocking=False):
+            if time.monotonic() - self._ultimo_aviso > 60:
+                self._ultimo_aviso = time.monotonic()
+                print("[%s] Limite de %d conexoes simultaneas atingido - recusando" %
+                      (db.agora(), self.MAX_CONEXOES), flush=True)
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._vagas.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._vagas.release()
+
+
 def main():
     for aviso in CFG.avisos:
         print("[CONFIG] %s" % aviso, flush=True)
-    if not CFG.dash_pass or len(CFG.dash_pass) < 8:
-        print("[ERRO] Defina DASH_PASS no .env (minimo 8 caracteres) antes de iniciar a API.",
-              file=sys.stderr, flush=True)
+    problema = erro_senha(CFG.dash_pass)
+    if problema:
+        print("[ERRO] %s" % problema, file=sys.stderr, flush=True)
         sys.exit(1)
     # Garante schema/migracoes mesmo que a API suba antes do agente
     conn = db.conectar(CFG.caminho_banco)
@@ -893,8 +960,7 @@ def main():
     finally:
         conn.close()
 
-    servidor = ThreadingHTTPServer((CFG.host_bind, CFG.porta), Manipulador)
-    servidor.daemon_threads = True
+    servidor = Servidor((CFG.host_bind, CFG.porta), Manipulador)
     print("[%s] Dashboard no ar: http://%s:%d (bind: %s)" % (
         db.agora(), CFG.servidor, CFG.porta, CFG.host_bind), flush=True)
     try:

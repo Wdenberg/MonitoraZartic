@@ -20,7 +20,7 @@ Clique numa câmera e veja o snapshot ao vivo.
 │  • ThreadPoolExecutor: ping em paralelo; TCP se o ping falhar         │
 │  • Histerese: SAIU só após N falhas; INSTABILIDADE após N leituras    │
 │  • Thread S.M.A.R.T. (conexão própria)  • Limpeza horária do banco    │
-│  • Fila do Telegram em segundo plano (agrupa rajadas, escapa HTML)    │
+│  • Fila do Telegram no SQLite: reenvia quando a internet volta        │
 └──────────────────────────────┬────────────────────────────────────────┘
                                │ SQLite em modo WAL (rede_monitor.db)
             ┌──────────────────┼──────────────────────┐
@@ -138,11 +138,14 @@ Todos os scripts leem a mesma configuração (`monitor/config.py`). Lista comple
 
 | Variável | Padrão | Descrição |
 |----------|--------|-----------|
-| `DASH_USER` / `DASH_PASS` | `admin` / — | Login do dashboard. **`DASH_PASS` é obrigatória** (mín. 8 caracteres) |
+| `DASH_USER` / `DASH_PASS` | `admin` / — | Login do dashboard. **`DASH_PASS` é obrigatória** (mín. 8 caracteres; a senha de exemplo é recusada) |
 | `HOST_BIND` / `PORTA` | `0.0.0.0` / `8081` | Interface e porta da API |
+| `PROXY_CONFIAVEL` | — | IP do proxy reverso cujo `X-Forwarded-For` é aceito (ex.: `127.0.0.1` com `tailscale serve`) |
 | `REDES` | `192.168.1.0/24` | Uma ou mais redes, separadas por vírgula (máx. 4096 IPs) |
-| `GATEWAY` / `SERVIDOR` | `192.168.1.1` / `.3` | Gateway (eventos de queda de internet) e IP do servidor |
+| `GATEWAY` / `SERVIDOR` | `192.168.1.1` / `.3` | Gateway (eventos `GATEWAY_*`) e IP do servidor |
+| `INTERNET_ALVOS` | `1.1.1.1,8.8.8.8` | Alvos externos testados a cada varredura (eventos `INTERNET_*`); `0` desliga |
 | `INTERVALO` / `MAX_WORKERS` | `60` / `50` | Segundos entre varreduras / threads de ping |
+| `SEGUIR_MAC` | `1` | Quando um aparelho troca de IP (DHCP), o cadastro segue o MAC; `0` desliga |
 | `LIMITE_LATENCIA` | `200` | ms (cada dispositivo pode ter o seu limite) |
 | `FALHAS_PARA_OFFLINE` | `3` | Varreduras seguidas sem resposta antes de marcar offline e avisar |
 | `LEITURAS_INSTABILIDADE` | `3` | Leituras seguidas acima do limite antes de avisar |
@@ -255,7 +258,7 @@ plantas continuam funcionando como antes, e a mesma câmera pode estar nos dois.
 
 - **Tailscale** (mais simples): `curl -fsSL https://tailscale.com/install.sh | sh && sudo tailscale up`
   no servidor e o app no celular/notebook. Acesse `http://NOME-DO-SERVIDOR:8081`. Para HTTPS:
-  `sudo tailscale serve --bg 8081` e use `HOST_BIND=127.0.0.1`.
+  `sudo tailscale serve --bg 8081` e use `HOST_BIND=127.0.0.1` e `PROXY_CONFIAVEL=127.0.0.1`.
   Com `--advertise-routes=192.168.1.0/24` o link "interface web" das câmeras também funciona remotamente.
 - **WireGuard no MikroTik** (RouterOS 7): sem depender de terceiros.
 - **Cloudflare Tunnel + Access**: acesso pelo navegador, sem instalar nada, exige domínio.
@@ -266,6 +269,7 @@ plantas continuam funcionando como antes, e a mesma câmera pode estar nos dois.
 
 - Nenhum segredo no código: token, senhas e logins vêm só do `.env` (`chmod 640`).
 - Login HTTP Basic comparado em tempo constante; **10 erros em 5 min bloqueiam o IP por 10 min**.
+- No máximo 64 conexões simultâneas; conexão parada por 30 s é encerrada.
 - Escritas exigem o cabeçalho `X-Monitor: 1` (bloqueia CSRF); sem CORS aberto.
 - Cabeçalhos `Content-Security-Policy`, `X-Frame-Options`, `nosniff`; todo texto exibido no
   dashboard é escapado (correção de XSS); erros internos não são enviados ao navegador.
@@ -289,6 +293,7 @@ Todas as rotas exigem Basic Auth. POST/PUT/DELETE exigem também `X-Monitor: 1`.
 | POST | `/api/dispositivos` | Cria: `{"ip","nome","tipo","portas","snapshot_url",...}` |
 | PUT / DELETE | `/api/dispositivos/<ip>` | Edita (`nome, mac, tipo, portas, limite_latencia, silenciado, bloqueado, manual, snapshot_url, camera_usuario, camera_senha`) / remove |
 | GET | `/api/eventos?limite=50` | Últimos eventos (máx. 1000) |
+| GET | `/api/agente` | Sinal de vida do agente: `ativo`, `ultima_varredura`, `segundos` |
 | GET | `/api/metricas` · `/api/discos` · `/api/config` | Servidor, S.M.A.R.T., parâmetros |
 | GET | `/api/latencia?ip=<ip>&horas=<1-168>` | Série de latência + estatísticas |
 | GET | `/api/export/<dispositivos\|eventos\|discos\|latencia>?formato=csv\|json&limite=&ip=&horas=` | Exportação |
@@ -333,12 +338,34 @@ python3 agente_rede.py --help             # todas as opções do agente
 SQLite em modo WAL (`rede_monitor.db`). Tabelas: `dispositivos`, `eventos`,
 `historico_latencia`, `discos_smart`, `mapas` (`tipo` planta/osm, centro e zoom do mapa
 geográfico), `mapa_pontos` (chave `(ip, mapa_id)`; `x,y` na planta, `lat,lng` no geográfico) e
-`cache_geocodificacao` (respostas do Nominatim, apagadas após 30 dias pela limpeza do agente). Horários gravados em **hora local**;
+`cache_geocodificacao` (respostas do Nominatim, apagadas após 30 dias pela limpeza do agente),
+`fila_telegram` (alertas ainda não entregues; até 500, por no máximo 7 dias) e `estado_agente`
+(hora da última varredura). Horários gravados em **hora local**;
 as consultas de janela de tempo também usam hora local (corrigido: antes misturavam UTC e
 "perdiam" as últimas horas).
 
 Tipos de evento: `NOVO`, `SAIU`, `RETORNOU`, `INSTABILIDADE`, `GATEWAY_CAIU`,
-`GATEWAY_ONLINE`, `SERVIDOR_INICIADO`, `SMART_ALERTA`.
+`GATEWAY_ONLINE`, `INTERNET_CAIU`, `INTERNET_ONLINE`, `IP_ALTERADO`, `SERVIDOR_INICIADO`, `SMART_ALERTA`.
+
+**Troca de IP (DHCP).** Se um MAC cadastrado aparece em outro IP e o antigo parou de responder, nome,
+configuração, pontos nos mapas e histórico passam para o IP novo (`IP_ALTERADO`). Não acontece com o
+gateway, o servidor e os `DISPOSITIVOS_CONHECIDOS`, com MAC repetido (roteador com vários IPs), nem se
+o IP novo já tiver outro dispositivo configurado. Só funciona na mesma rede do servidor (o MAC vem do
+ARP) e celulares com MAC aleatório continuam aparecendo como novos.
+
+**Redes grandes.** Dispositivos conhecidos são verificados em todo ciclo. IPs vazios são varridos em
+rodízio quando não cabem no intervalo (com o padrão, acima de ~1800), então a descoberta de um
+aparelho novo pode levar alguns ciclos. Aumentar `MAX_WORKERS` acelera.
+
+**Histórico de latência.** Verificações sem resposta também são gravadas (`status='offline'`, latência
+vazia na API e nas exportações) e contam na disponibilidade.
+
+`SMART_ALERTA` é gerado por falha S.M.A.R.T., aumento de setores realocados/pendentes/irrecuperáveis
+ou temperatura acima de `SMART_TEMP_MAX`. `SMART_ALERTA_COOLDOWN` limita só o alerta de temperatura.
+Problemas que continuam são avisados de novo quando o agente reinicia.
+
+Se o agente ficar cerca de 3 ciclos sem concluir uma varredura, o topo do dashboard mostra
+**"Agente parado — dados de ..."** em vermelho.
 
 ## 🧪 Testes
 

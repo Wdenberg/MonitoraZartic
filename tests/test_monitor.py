@@ -6,9 +6,11 @@ Rodar na raiz do projeto:  python3 -m unittest discover -s tests -v
 import base64
 import hashlib
 import importlib.util
+import io
 import json
 import os
 import shutil
+import socket
 import sqlite3
 import sys
 import tempfile
@@ -19,6 +21,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
+from unittest import mock
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 RAIZ = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -93,6 +96,29 @@ class TesteConfig(unittest.TestCase):
         cfg = mconfig.carregar_config(ler_env=False, caminho_json="/nao/existe")
         self.assertEqual(len(cfg.ips_monitorados()), mconfig.MAX_IPS_VARREDURA)
 
+    def test_rede_invalida_avisa_na_carga_e_nao_acumula(self):
+        os.environ["REDES"] = "192.168.1.0/33,10.0.0.0/30"
+        cfg = mconfig.carregar_config(ler_env=False, caminho_json="/nao/existe")
+        self.assertEqual(cfg.avisos, ["Rede invalida ignorada: 192.168.1.0/33"])
+        for _ in range(3):
+            self.assertEqual(len(cfg.ips_monitorados()), 2)
+        self.assertEqual(len(cfg.avisos), 1)
+        os.environ["REDES"] = "abc"
+        cfg = mconfig.carregar_config(ler_env=False, caminho_json="/nao/existe")
+        self.assertTrue(any("Nenhuma rede valida" in a for a in cfg.avisos))
+
+    def test_internet_alvos_e_proxy(self):
+        def carregar(**env):
+            limpar_env()
+            os.environ.update(env)
+            return mconfig.carregar_config(ler_env=False, caminho_json="/nao/existe")
+        self.assertEqual(carregar().internet_alvos, ["1.1.1.1", "8.8.8.8"])
+        self.assertEqual(carregar(INTERNET_ALVOS="0").internet_alvos, [])
+        self.assertEqual(carregar(INTERNET_ALVOS="9.9.9.9, exemplo.com").internet_alvos, ["9.9.9.9", "exemplo.com"])
+        self.assertTrue(carregar(INTERNET_ALVOS="-f").avisos)          # nao vira opcao do ping
+        self.assertEqual(carregar(PROXY_CONFIAVEL="127.0.0.1").proxy_confiavel, ["127.0.0.1"])
+        self.assertTrue(carregar(PROXY_CONFIAVEL="qualquer").avisos)
+
     def test_config_mapa_geografico(self):
         cfg = mconfig.carregar_config(ler_env=False, caminho_json="/nao/existe")
         self.assertEqual(cfg.mapa_tile_url, "https://tile.openstreetmap.org/{z}/{x}/{y}.png")
@@ -151,6 +177,17 @@ class TesteBanco(unittest.TestCase):
         self.assertEqual(r1["estatisticas"]["quantidade"], 1)
         self.assertEqual(r3["estatisticas"]["quantidade"], 2)
         self.assertEqual(r3["estatisticas"]["max"], 9.0)
+
+    def test_estado_agente(self):
+        self.assertEqual(db.estado_agente(self.conn),
+                         {"ativo": False, "ultima_varredura": None, "segundos": None})
+        db.registrar_varredura(self.conn, 60, 6)
+        self.assertTrue(db.estado_agente(self.conn)["ativo"])
+        self.conn.execute("UPDATE estado_agente SET ultima_varredura = ultima_varredura - 600")
+        self.assertFalse(db.estado_agente(self.conn)["ativo"])
+        db.registrar_varredura(self.conn, 60, 300)   # rede grande: varredura lenta nao e "parado"
+        self.conn.execute("UPDATE estado_agente SET ultima_varredura = ultima_varredura - 600")
+        self.assertTrue(db.estado_agente(self.conn)["ativo"])
 
     def test_limpeza(self):
         velho, novo = db.instante_atras(10 * 86400), db.agora()
@@ -264,11 +301,11 @@ class TesteHisterese(unittest.TestCase):
         self.notif = FakeNotificador()
         self.primeira = True
 
-    def varrer(self, resultados, macs=None):
+    def varrer(self, resultados, macs=None, internet=None):
         resultados = dict(resultados)
         resultados.setdefault("10.0.0.1", (True, 1.0))
         agente_rede.processar_varredura(self.conn, self.cfg, self.estado, self.notif,
-                                        resultados, macs or {}, self.primeira)
+                                        resultados, macs or {}, self.primeira, internet)
         self.primeira = False
 
     def tipos(self):
@@ -344,6 +381,128 @@ class TesteHisterese(unittest.TestCase):
         self.assertEqual(self.tipos()[-1], "GATEWAY_ONLINE")
         self.assertNotIn("SAIU", self.tipos())
 
+    # -- troca de IP (DHCP)
+    MAC = "AA:BB:CC:00:00:01"
+
+    def _camera(self, ip="10.0.0.5"):
+        self.varrer({ip: (True, 5.0)}, macs={ip: self.MAC})
+        self.conn.execute("UPDATE dispositivos SET nome='Portaria', tipo='camera', "
+                          "snapshot_url='http://10.0.0.5:80/foto?x=10.0.0.55' WHERE ip=?", (ip,))
+        self.conn.execute("INSERT INTO mapas (nome, arquivo, criado) VALUES ('T', 'x', 'x')")
+        db.salvar_ponto(self.conn, ip, 1, x=10, y=20)
+        self.conn.commit()
+
+    def test_troca_de_ip_leva_o_cadastro(self):
+        self._camera()
+        for _ in range(3):
+            self.assertEqual(self.status("10.0.0.5"), "online")
+            self.varrer({"10.0.0.5": (False, 0), "10.0.0.8": (True, 4.0)},
+                        macs={"10.0.0.8": self.MAC, "10.0.0.5": self.MAC})   # ARP antigo ainda presente
+        d = db.obter_dispositivo(self.conn, "10.0.0.8")
+        self.assertEqual((d["nome"], d["tipo"], d["status"]), ("Portaria", "camera", "online"))
+        self.assertEqual(d["snapshot_url"], "http://10.0.0.8:80/foto?x=10.0.0.55")
+        self.assertEqual([p["ip"] for p in db.listar_mapas(self.conn)[0]["pontos"]], ["10.0.0.8"])
+        self.assertGreaterEqual(len(db.historico_latencia(self.conn, "10.0.0.8")["serie"]), 2)
+        # sobra do cache ARP no IP antigo nao recria o dispositivo
+        self.varrer({"10.0.0.5": (False, 0), "10.0.0.8": (True, 4.0)},
+                    macs={"10.0.0.8": self.MAC, "10.0.0.5": self.MAC})
+        self.assertIsNone(db.obter_dispositivo(self.conn, "10.0.0.5"))
+        self.assertEqual(self.tipos(), ["NOVO", "IP_ALTERADO"])
+
+    def test_troca_de_ip_depois_de_desligado(self):
+        self._camera()
+        for _ in range(4):
+            self.varrer({"10.0.0.5": (False, 0)})
+        self.varrer({"10.0.0.5": (False, 0), "10.0.0.8": (True, 4.0)}, macs={"10.0.0.8": self.MAC})
+        self.assertEqual(self.tipos(), ["NOVO", "SAIU", "IP_ALTERADO"])
+
+    def test_mesmo_mac_em_dois_ips_nao_move(self):
+        self._camera()
+        for _ in range(4):
+            self.varrer({"10.0.0.5": (True, 1.0), "10.0.0.8": (True, 4.0)},
+                        macs={"10.0.0.5": self.MAC, "10.0.0.8": self.MAC})
+        self.assertEqual(db.obter_dispositivo(self.conn, "10.0.0.5")["nome"], "Portaria")
+        self.assertIsNotNone(db.obter_dispositivo(self.conn, "10.0.0.8"))
+        self.assertNotIn("IP_ALTERADO", self.tipos())
+
+    def test_troca_de_ip_nao_atropela_configurado_nem_fixo(self):
+        self._camera()
+        self.varrer({"10.0.0.8": (True, 1.0), "10.0.0.5": (True, 1.0)}, macs={"10.0.0.8": "AA:BB:CC:00:00:02"})
+        self.conn.execute("UPDATE dispositivos SET nome='NVR' WHERE ip='10.0.0.8'")
+        for _ in range(4):
+            self.varrer({"10.0.0.5": (False, 0), "10.0.0.8": (True, 4.0)}, macs={"10.0.0.8": self.MAC})
+        self.assertEqual(db.obter_dispositivo(self.conn, "10.0.0.8")["nome"], "NVR")
+        self.assertEqual(db.obter_dispositivo(self.conn, "10.0.0.5")["nome"], "Portaria")
+        self.assertNotIn("IP_ALTERADO", self.tipos())
+
+    def test_troca_de_ip_desligada(self):
+        self.cfg.seguir_mac = False
+        self._camera()
+        for _ in range(4):
+            self.varrer({"10.0.0.5": (False, 0), "10.0.0.8": (True, 4.0)}, macs={"10.0.0.8": self.MAC})
+        self.assertNotIn("IP_ALTERADO", self.tipos())
+
+    # -- historico e redes grandes
+    def test_quedas_ficam_no_historico(self):
+        self.varrer({"10.0.0.5": (True, 10.0)})
+        self.varrer({"10.0.0.5": (False, 0)})
+        r = db.historico_latencia(self.conn, "10.0.0.5")
+        self.assertEqual([(p["status"], p["latencia_ms"]) for p in r["serie"]], [("online", 10.0), ("offline", None)])
+        e = r["estatisticas"]
+        self.assertEqual((e["min"], e["media"], e["quantidade"], e["sem_resposta"], e["disponibilidade"]),
+                         (10.0, 10.0, 1, 1, 50.0))
+
+    def test_rede_grande_em_rodizio(self):
+        self.cfg.redes, self.cfg.internet_alvos = ["10.1.0.0/20"], []
+        self.cfg.max_workers, self.cfg.intervalo = 50, 60
+        ciclos = []
+
+        def verificar(ip, portas):
+            ciclos[-1].append(ip)
+            return ip, ip == "10.0.0.1", 1.0
+        with mock.patch.object(agente_rede, "verificar_ip", verificar), \
+                mock.patch.object(agente_rede, "ler_arp", dict):
+            for _ in range(3):
+                ciclos.append([])
+                self.assertTrue(agente_rede.executar_ciclo(self.conn, self.cfg, self.estado, None, False))
+        for ciclo in ciclos:
+            self.assertLessEqual(len(ciclo), 1801)
+            self.assertIn("10.0.0.1", ciclo)
+        self.assertEqual(len(set().union(*ciclos)), 4094 + 1)   # rede inteira + gateway
+
+    def test_queda_do_provedor(self):
+        self.varrer({}, internet=True)
+        self.varrer({}, internet=False)
+        self.varrer({}, internet=False)
+        self.assertNotIn("INTERNET_CAIU", self.tipos())
+        for _ in range(3):
+            self.varrer({}, internet=False)
+        self.assertEqual(self.tipos().count("INTERNET_CAIU"), 1)
+        self.varrer({}, internet=True)
+        self.assertEqual(self.tipos()[-1], "INTERNET_ONLINE")
+        self.assertNotIn("GATEWAY_CAIU", self.tipos())
+
+    def test_gateway_fora_nao_duplica_alerta_de_internet(self):
+        self.varrer({}, internet=True)
+        for _ in range(6):
+            self.varrer({"10.0.0.1": (False, 0)}, internet=False)
+        self.assertEqual(self.tipos().count("GATEWAY_CAIU"), 1)
+        self.assertNotIn("INTERNET_CAIU", self.tipos())
+        for _ in range(3):   # gateway voltou, provedor nao
+            self.varrer({}, internet=False)
+        self.assertEqual(self.tipos().count("INTERNET_CAIU"), 1)
+
+    def test_erro_na_varredura_libera_o_banco(self):
+        self.cfg.redes, self.cfg.internet_alvos = ["10.0.0.5/32"], []
+        with mock.patch.object(agente_rede, "verificar_ip", lambda ip, portas: (ip, True, 1.0)), \
+                mock.patch.object(agente_rede, "ler_arp", dict):
+            with mock.patch.object(agente_rede, "registrar_evento", side_effect=RuntimeError("x")):
+                self.assertFalse(agente_rede.executar_ciclo(self.conn, self.cfg, self.estado, None, False))
+            self.assertFalse(self.conn.in_transaction)
+            self.assertFalse(db.estado_agente(self.conn)["ativo"])
+            self.assertTrue(agente_rede.executar_ciclo(self.conn, self.cfg, self.estado, None, False))
+        self.assertTrue(db.estado_agente(self.conn)["ativo"])
+
     def test_telegram_escapa_html(self):
         self.varrer({"10.0.0.5": (True, 5.0)})
         self.conn.execute("UPDATE dispositivos SET nome='<b>A&B</b>' WHERE ip='10.0.0.5'")
@@ -361,6 +520,90 @@ class TesteHisterese(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
+class TesteFilaTelegram(unittest.TestCase):
+    def setUp(self):
+        self.caminho = os.path.join(tempfile.mkdtemp(), "f.db")
+        self.conn = db.conectar(self.caminho)
+        self.addCleanup(self.conn.close)
+        db.inicializar(self.conn)
+        self.enviadas = []
+        self.erro = None
+
+    def notificador(self):
+        with mock.patch.object(agente_rede.threading, "Thread"):   # sem thread: teste controla o envio
+            return agente_rede.NotificadorTelegram("TOKEN", "1", True, self.caminho)
+
+    def urlopen(self, requisicao, timeout=None):
+        texto = json.loads(requisicao.data.decode())["text"]
+        erro = self.erro(texto) if self.erro else None
+        if erro:
+            raise erro
+        self.enviadas.append(texto)
+        return io.BytesIO(b"{}")
+
+    def processar(self, notif):
+        with mock.patch.object(agente_rede.urllib.request, "urlopen", self.urlopen):
+            return notif.enviar_pendentes(self.conn)
+
+    @staticmethod
+    def http(codigo, corpo):
+        return urllib.error.HTTPError("http://x", codigo, "erro", {}, io.BytesIO(json.dumps(corpo).encode()))
+
+    def test_sem_internet_guarda_e_entrega_depois_de_reiniciar(self):
+        notif = self.notificador()
+        notif.enviar("GATEWAY_CAIU")
+        notif.enviar("SAIU")
+        self.erro = lambda texto: urllib.error.URLError("rede fora")
+        esperas = [self.processar(notif) for _ in range(8)]
+        self.assertEqual(esperas[:3], [5, 10, 20])
+        self.assertEqual(esperas[-1], 120)
+        self.erro = None
+        self.assertEqual(self.processar(self.notificador()), 0)    # "agente reiniciado"
+        self.assertEqual(self.enviadas, ["GATEWAY_CAIU\n\nSAIU"])
+        self.assertEqual(db.fila_telegram_listar(self.conn), [])
+
+    def test_respeita_retry_after(self):
+        notif = self.notificador()
+        notif.enviar("x")
+        self.erro = lambda texto: self.http(429, {"parameters": {"retry_after": 17}})
+        self.assertEqual(self.processar(notif), 17)
+        self.assertEqual(len(db.fila_telegram_listar(self.conn)), 1)
+
+    def test_mensagem_invalida_nao_trava_as_outras(self):
+        notif = self.notificador()
+        for texto in ("boa1", "ruim", "boa2"):
+            notif.enviar(texto)
+        self.erro = lambda texto: self.http(400, {"description": "Bad Request: can't parse entities"}) \
+            if "ruim" in texto else None
+        self.assertEqual(self.processar(notif), 0)
+        self.assertEqual(self.enviadas, ["boa1", "boa2"])
+
+    def test_chat_errado_mantem_na_fila(self):
+        notif = self.notificador()
+        notif.enviar("x")
+        self.erro = lambda texto: self.http(400, {"description": "Bad Request: chat not found"})
+        self.assertGreater(self.processar(notif), 0)
+        self.assertEqual(len(db.fila_telegram_listar(self.conn)), 1)
+
+    def test_fila_limitada_e_lotes_no_tamanho(self):
+        notif = self.notificador()
+        notif.MAX_FILA = 3
+        for letra in "abcd":
+            notif.enviar(letra * 2000)
+        self.assertEqual(self.processar(notif), 0)
+        self.assertEqual([t[0] for t in self.enviadas], ["b", "c", "d"])
+
+    def test_thread_entrega(self):
+        with mock.patch.object(agente_rede.NotificadorTelegram, "JANELA_AGRUPAMENTO", 0.05), \
+                mock.patch.object(agente_rede.urllib.request, "urlopen", self.urlopen):
+            agente_rede.NotificadorTelegram("TOKEN", "1", True, self.caminho).enviar("oi")
+            limite = time.time() + 5
+            while (not self.enviadas or db.fila_telegram_listar(self.conn)) and time.time() < limite:
+                time.sleep(0.02)
+        self.assertEqual(self.enviadas, ["oi"])
+
+
+# ---------------------------------------------------------------------------
 class TesteSmartEPing(unittest.TestCase):
     def test_formato_oficial_smartctl(self):
         dados = {
@@ -372,8 +615,19 @@ class TesteSmartEPing(unittest.TestCase):
         }
         snap = agente_rede._extrair_dados_smart(dados, "/dev/sda")
         self.assertEqual((snap["modelo"], snap["status"], snap["temperatura"]), ("Samsung SSD 870", "PASSED", 38.0))
-        self.assertEqual(snap["desgaste_percentual"], 97.0)
+        self.assertEqual(snap["desgaste_percentual"], 3.0)   # 97 = vida restante
         self.assertIn("REALLOCATED", snap["atributos_criticos"])
+
+    def test_desgaste_ssd(self):
+        def desgaste(nome, valor, **extra):
+            return agente_rede._extrair_desgaste_smart(dict(
+                {"ata_smart_attributes": {"table": [{"name": nome, "value": valor, "raw": {"value": 5}}]}}, **extra))
+        self.assertEqual(desgaste("Wear_Leveling_Count", 100), 0.0)
+        self.assertEqual(desgaste("Percent_Lifetime_Remain", 80), 20.0)
+        self.assertEqual(desgaste("Media_Wearout_Indicator", 0), 100.0)
+        self.assertIsNone(desgaste("Wear_Leveling_Count", 200))        # escala desconhecida
+        self.assertIsNone(desgaste("Raw_Read_Error_Rate", 100))        # HD comum
+        self.assertEqual(desgaste("Wear_Leveling_Count", 100, endurance_used={"current_percent": 12}), 12.0)
 
     def test_nvme_e_falha(self):
         dados = {"smart_status": {"passed": False},
@@ -390,6 +644,41 @@ class TesteSmartEPing(unittest.TestCase):
                   "desgaste_percentual": None, "modelo": "", "serial": "", "atributos_criticos": "[]"}
         self.assertTrue(mon.avaliar(conn, quente))
         self.assertFalse(mon.avaliar(conn, quente))
+
+    def _smart(self, status="PASSED", temp=40, **setores):
+        return {"dispositivo": "/dev/sda", "status": status, "temperatura": temp,
+                "desgaste_percentual": None,
+                "atributos_criticos": json.dumps([{"nome": n, "valor": v} for n, v in setores.items()])}
+
+    def _monitor(self):
+        conn = db.conectar(os.path.join(tempfile.mkdtemp(), "s.db"))
+        self.addCleanup(conn.close)
+        db.inicializar(conn)
+        return conn, agente_rede.MonitorSmart(
+            mconfig.Config(smart_temp_max=50, smart_alerta_cooldown=3600), None)
+
+    def test_falha_nao_e_escondida_pelo_cooldown_de_temperatura(self):
+        conn, mon = self._monitor()
+        self.assertTrue(mon.avaliar(conn, self._smart(temp=60)))
+        self.assertTrue(mon.avaliar(conn, self._smart("FAILED")))
+        self.assertFalse(mon.avaliar(conn, self._smart("FAILED")))      # nao repete
+        self.assertFalse(mon.avaliar(conn, self._smart("UNKNOWN")))
+        self.assertFalse(mon.avaliar(conn, self._smart("FAILED")))      # leitura ruim nao rearma
+
+    def test_alerta_quando_setores_defeituosos_aumentam(self):
+        conn, mon = self._monitor()
+        self.assertFalse(mon.avaliar(conn, self._smart(CURRENT_PENDING_SECTOR=0, RAW_READ_ERROR_RATE=999)))
+        self.assertTrue(mon.avaliar(conn, self._smart(CURRENT_PENDING_SECTOR=8)))
+        self.assertFalse(mon.avaliar(conn, self._smart(CURRENT_PENDING_SECTOR=8)))
+        self.assertTrue(mon.avaliar(conn, self._smart(CURRENT_PENDING_SECTOR=9)))
+        self.assertIn("CURRENT_PENDING_SECTOR: 9", db.listar_eventos(conn, 1)[0]["descricao"])
+
+    def test_falha_reavisada_se_o_banco_falhar(self):
+        conn, mon = self._monitor()
+        with mock.patch.object(agente_rede, "registrar_evento", side_effect=sqlite3.OperationalError):
+            with self.assertRaises(sqlite3.OperationalError):
+                mon.avaliar(conn, self._smart("FAILED"))
+        self.assertTrue(mon.avaliar(conn, self._smart("FAILED")))
 
     def test_parse_portas(self):
         self.assertEqual(agente_rede.parse_portas("554, 80;x,99999,0"), [554, 80])
@@ -571,6 +860,69 @@ class TesteApi(unittest.TestCase):
                 return resp.status, resp.read(), dict(resp.headers)
         except urllib.error.HTTPError as e:
             return e.code, e.read(), dict(e.headers)
+
+    def test_ip_do_cliente_atras_de_proxy(self):
+        f = self.api.ip_do_cliente
+        self.assertEqual(f("127.0.0.1", "6.6.6.6, 100.64.0.9", ["127.0.0.1"]), "100.64.0.9")
+        self.assertEqual(f("127.0.0.1", "100.64.0.9", []), "127.0.0.1")            # nao configurado
+        self.assertEqual(f("192.168.1.9", "1.2.3.4", ["127.0.0.1"]), "192.168.1.9")  # cabecalho forjado
+        self.assertEqual(f("127.0.0.1", "lixo", ["127.0.0.1"]), "127.0.0.1")
+
+    def test_bloqueio_por_cliente_atras_de_proxy(self):
+        def tentar(cliente, senha):
+            cred = base64.b64encode(("admin:" + senha).encode()).decode()
+            r = urllib.request.Request(self.base + "/api/config", headers={
+                "Authorization": "Basic " + cred, "X-Forwarded-For": cliente})
+            try:
+                with urllib.request.urlopen(r, timeout=10) as resp:
+                    return resp.status
+            except urllib.error.HTTPError as e:
+                e.close()
+                return e.code
+        with mock.patch.object(self.api.CFG, "proxy_confiavel", ["127.0.0.1"]), \
+                mock.patch.object(self.api, "CONTROLE_LOGIN", self.api.ControleLogin()):
+            for _ in range(10):
+                self.assertEqual(tentar("100.64.0.1", "errada"), 401)
+            self.assertEqual(tentar("100.64.0.1", "senha-de-teste-123"), 429)
+            self.assertEqual(tentar("100.64.0.2", "senha-de-teste-123"), 200)
+
+    def test_senha_de_exemplo_recusada(self):
+        self.assertIsNotNone(self.api.erro_senha(""))
+        self.assertIsNotNone(self.api.erro_senha("curta"))
+        self.assertIsNotNone(self.api.erro_senha("troque-por-uma-senha-forte"))
+        self.assertIsNone(self.api.erro_senha("senha-de-teste-123"))
+
+    def test_limite_de_conexoes_e_timeout(self):
+        with mock.patch.object(self.api.Servidor, "MAX_CONEXOES", 2), \
+                mock.patch.object(self.api.Manipulador, "timeout", 1):
+            servidor = self.api.Servidor(("127.0.0.1", 0), self.api.Manipulador)
+            threading.Thread(target=servidor.serve_forever, daemon=True).start()
+            endereco = servidor.server_address
+            paradas = [socket.create_connection(endereco, timeout=5) for _ in range(2)]
+            try:
+                time.sleep(0.2)
+                with socket.create_connection(endereco, timeout=0.6) as extra:
+                    self.assertEqual(extra.recv(1), b"")          # recusada na hora
+                for s in paradas:
+                    self.assertEqual(s.recv(1), b"")              # encerradas pelo timeout
+                time.sleep(0.2)
+                with socket.create_connection(endereco, timeout=5) as nova:   # vagas devolvidas
+                    nova.sendall(b"GET / HTTP/1.0\r\n\r\n")
+                    self.assertIn(b"401", nova.recv(100))
+            finally:
+                for s in paradas:
+                    s.close()
+                servidor.shutdown()
+                servidor.server_close()
+
+    def test_agente_sinal_de_vida(self):
+        self.assertEqual(self.req("GET", "/api/agente", auth=False)[0], 401)
+        conn = db.conectar(self.api.CFG.caminho_banco)
+        db.registrar_varredura(conn, 60, 5)
+        conn.close()
+        codigo, corpo, _ = self.req("GET", "/api/agente")
+        self.assertEqual(codigo, 200)
+        self.assertTrue(json.loads(corpo)["ativo"])
 
     def j(self, *a, **k):
         codigo, corpo, _ = self.req(*a, **k)

@@ -124,8 +124,8 @@ def mostrar_eventos(conn, limite=30):
     for linha in linhas:
         tipo = linha["tipo"]
         icone = ICONE_EVENTO.get(tipo, "\U0001F514")
-        cor = VERDE if tipo in ("RETORNOU", "GATEWAY_ONLINE") else (
-            AMARELO if tipo in ("INSTABILIDADE", "SERVIDOR_INICIADO", "NOVO")
+        cor = VERDE if tipo in ("RETORNOU", "GATEWAY_ONLINE", "INTERNET_ONLINE") else (
+            AMARELO if tipo in ("INSTABILIDADE", "SERVIDOR_INICIADO", "NOVO", "IP_ALTERADO")
             else VERMELHO)
         print("%s %-18s %-16s %s%s%s" %
               (icone, tipo, linha["ip"], CIANO, linha["timestamp"], RESET))
@@ -174,10 +174,14 @@ def mostrar_latencia(conn, ip, horas=24):
 
     print("  Amostras: %d | Min: %.1f ms | Media: %.1f ms | Max: %.1f ms | Ultima: %.1f ms" % (
         stats["quantidade"], stats["min"], stats["media"], stats["max"], stats["ultima"]))
+    print("  Sem resposta: %d | Disponibilidade: %.2f%%" % (
+        stats["sem_resposta"], stats["disponibilidade"]))
     print()
     print("  Amostras recentes:")
     for linha in linhas[-10:]:
-        print("    %s | %s | %s ms" % (linha["timestamp"], linha["status"], float(linha["latencia_ms"])))
+        latencia = linha["latencia_ms"]
+        print("    %s | %s | %s" % (linha["timestamp"], linha["status"],
+                                    "sem resposta" if latencia is None else "%.1f ms" % latencia))
     print()
 
 

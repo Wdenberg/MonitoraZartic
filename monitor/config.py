@@ -89,6 +89,21 @@ def parse_dispositivos(valor):
     return resultado
 
 
+def _alvos(valor):
+    """Hosts/IPs para testar a internet; '0', 'nao' ou 'off' desliga."""
+    itens = _lista(valor)
+    if [i.lower() for i in itens] in (["0"], ["nao"], ["off"], ["false"]):
+        return []
+    for item in itens:
+        if not re.match(r"^[A-Za-z0-9][A-Za-z0-9.-]*$", item):   # vira argumento do ping
+            raise ValueError("alvo invalido: %s" % item)
+    return itens
+
+
+def _ips_proxy(valor):
+    return [str(ipaddress.ip_address(item)) for item in _lista(valor)]
+
+
 def _bool(valor):
     return str(valor).strip().lower() in ("1", "true", "sim", "yes", "on")
 
@@ -135,8 +150,10 @@ CAMPOS = {
     "REDES": ("redes", _lista),
     "GATEWAY": ("gateway", str),
     "SERVIDOR": ("servidor", str),
+    "INTERNET_ALVOS": ("internet_alvos", _alvos),
     "INTERVALO": ("intervalo", int),
     "MAX_WORKERS": ("max_workers", int),
+    "SEGUIR_MAC": ("seguir_mac", _bool),
     "LIMITE_LATENCIA": ("limite_latencia", float),
     "FALHAS_PARA_OFFLINE": ("falhas_para_offline", int),
     "LEITURAS_INSTABILIDADE": ("leituras_instabilidade", int),
@@ -152,6 +169,7 @@ CAMPOS = {
     "DISPOSITIVOS_CONHECIDOS": ("dispositivos_conhecidos", parse_dispositivos),
     "HOST_BIND": ("host_bind", str),
     "PORTA": ("porta", int),
+    "PROXY_CONFIAVEL": ("proxy_confiavel", _ips_proxy),
     "DASH_USER": ("dash_user", str),
     "DASH_PASS": ("dash_pass", str),
     "PARTICOES": ("particoes", _lista),
@@ -176,8 +194,11 @@ class Config:
     redes: List[str] = field(default_factory=lambda: ["192.168.1.0/24"])
     gateway: str = "192.168.1.1"
     servidor: str = "192.168.1.3"
+    # Internet "no ar" = pelo menos um destes responde (ping ou TCP 443/53)
+    internet_alvos: List[str] = field(default_factory=lambda: ["1.1.1.1", "8.8.8.8"])
     intervalo: int = 60
     max_workers: int = 50
+    seguir_mac: bool = True                # DHCP: o cadastro acompanha o MAC para o IP novo
     limite_latencia: float = 200.0
     # Histerese: quantas leituras seguidas antes de mudar o estado/alertar
     falhas_para_offline: int = 3
@@ -194,6 +215,8 @@ class Config:
     dispositivos_conhecidos: Dict[str, str] = field(default_factory=dict)
     host_bind: str = "0.0.0.0"
     porta: int = 8081
+    # Proxies cujo X-Forwarded-For e aceito para identificar o cliente
+    proxy_confiavel: List[str] = field(default_factory=list)
     dash_user: str = "admin"
     dash_pass: str = ""
     particoes: List[str] = field(default_factory=lambda: ["/"])
@@ -238,6 +261,10 @@ class Config:
             except (TypeError, ValueError):
                 self.avisos.append("%s: valor invalido para %s (%r) - ignorado" % (origem, chave, valor))
 
+    def _avisar(self, texto):
+        if texto not in self.avisos:   # ips_monitorados() roda a cada varredura
+            self.avisos.append(texto)
+
     def ips_monitorados(self):
         """Lista de IPs (str) de todas as redes configuradas, sem duplicatas."""
         ips = []
@@ -246,7 +273,7 @@ class Config:
             try:
                 net = ipaddress.ip_network(rede, strict=False)
             except ValueError:
-                self.avisos.append("Rede invalida ignorada: %s" % rede)
+                self._avisar("Rede invalida ignorada: %s" % rede)
                 continue
             hosts = [net.network_address] if net.num_addresses == 1 else net.hosts()
             for ip in hosts:
@@ -255,7 +282,7 @@ class Config:
                     vistos.add(texto)
                     ips.append(texto)
                 if len(ips) >= MAX_IPS_VARREDURA:
-                    self.avisos.append(
+                    self._avisar(
                         "Limite de %d IPs atingido; redes restantes ignoradas" % MAX_IPS_VARREDURA)
                     return ips
         return ips
@@ -305,4 +332,6 @@ def carregar_config(cli=None, caminho_json=None, ler_env=True):
     cfg.aplicar(_legado(ambiente), ".env (legado)")
     cfg.aplicar({k: v for k, v in ambiente.items() if k in CAMPOS}, "ambiente")
     cfg.aplicar(cli or {}, "linha de comando")
+    if not cfg.ips_monitorados():   # tambem gera os avisos de rede invalida ja na partida
+        cfg._avisar("Nenhuma rede valida em REDES: a varredura nao vai descobrir dispositivos")
     return cfg

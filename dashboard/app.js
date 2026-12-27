@@ -13,7 +13,7 @@
   var ICONES = {
     NOVO: "🆕", SAIU: "🔴", RETORNOU: "🟢",
     INSTABILIDADE: "⚠️", GATEWAY_CAIU: "🌐❌",
-    GATEWAY_ONLINE: "🌐✅", SERVIDOR_INICIADO: "🚀",
+    GATEWAY_ONLINE: "🌐✅", INTERNET_CAIU: "🌍❌", INTERNET_ONLINE: "🌍✅", IP_ALTERADO: "🔀", SERVIDOR_INICIADO: "🚀",
     SMART_ALERTA: "💾"
   };
   var ICONE_TIPO = {
@@ -178,9 +178,14 @@
     definirBadge("badge-armazenamento", maior);
   }
 
-  function atualizarStatus(online) {
-    porId("status-servidor").classList.toggle("offline", !online);
-    porId("status-texto").textContent = online ? "Servidor online" : "API indisponível";
+  // A API pode responder com o agente parado: nesse caso os dados estao velhos
+  function atualizarStatus(online, agente) {
+    var texto = "Monitoramento ativo";
+    if (!online || !agente) texto = "API indisponível";
+    else if (!agente.ultima_varredura) texto = "Agente ainda não fez nenhuma varredura";
+    else if (!agente.ativo) texto = "Agente parado — dados de " + agente.ultima_varredura;
+    porId("status-servidor").classList.toggle("offline", !(online && agente && agente.ativo));
+    porId("status-texto").textContent = texto;
   }
 
   // --------------------------------------------------------- dispositivos
@@ -302,69 +307,177 @@
   }
 
   // ------------------------------------------------------------- latencia
-  function desenharGrafico(serie) {
+  // Horarios do servidor ("AAAA-MM-DD HH:MM:SS") viram ms "como se fossem UTC": so
+  // servem para medir distancias e nao dependem do fuso do navegador.
+  function instante(texto) { return Date.parse(String(texto).replace(" ", "T") + "Z"); }
+
+  function doisDigitos(n) { return (n < 10 ? "0" : "") + n; }
+
+  function rotuloHora(ms) {
+    var d = new Date(ms);
+    var h = d.getUTCHours(), m = d.getUTCMinutes();
+    return h === 0 && m === 0 ? doisDigitos(d.getUTCDate()) + "/" + doisDigitos(d.getUTCMonth() + 1)
+      : doisDigitos(h) + ":" + doisDigitos(m);
+  }
+
+  function passoRedondo(maximo, divisoes) {
+    var bruto = maximo / divisoes, base = Math.pow(10, Math.floor(Math.log(bruto) / Math.LN10));
+    var fator = [1, 2, 5, 10].filter(function (f) { return f * base >= bruto; })[0];
+    return fator * base;
+  }
+
+  function svgEl(pai, nome, atributos, texto) {
+    var el = document.createElementNS("http://www.w3.org/2000/svg", nome);
+    Object.keys(atributos).forEach(function (k) { el.setAttribute(k, atributos[k]); });
+    if (texto !== undefined) el.textContent = texto;
+    pai.appendChild(el);
+    return el;
+  }
+
+  // Separa a serie em trechos continuos com resposta e faixas sem resposta.
+  // Buraco nos dados (agente parado) nao vira nem linha nem queda: fica vazio.
+  function separarSerie(serie, buraco) {
+    var trechos = [], quedas = [], trecho = null, queda = null, anterior = null;
+    serie.forEach(function (p) {
+      var ponto = { t: instante(p.timestamp), v: Number(p.latencia_ms) || 0, online: p.status === "online" };
+      if (anterior !== null && ponto.t - anterior > buraco) trecho = queda = null;
+      if (ponto.online) {
+        if (queda) { queda.fim = ponto.t; queda = null; }
+        if (!trecho) { trecho = []; trechos.push(trecho); }
+        trecho.push(ponto);
+      } else {
+        trecho = null;
+        if (!queda) { queda = { ini: ponto.t, fim: ponto.t }; quedas.push(queda); }
+        queda.fim = ponto.t;
+      }
+      anterior = ponto.t;
+    });
+    return { trechos: trechos, quedas: quedas };
+  }
+
+  var ultimoGrafico = null;   // para redesenhar quando a janela muda de tamanho
+
+  function desenharGrafico(dados, limite) {
+    ultimoGrafico = dados ? { dados: dados, limite: limite } : null;
     var container = porId("grafico-container");
-    var NS = "http://www.w3.org/2000/svg";
     container.textContent = "";
-    var svg = document.createElementNS(NS, "svg");
-    svg.setAttribute("viewBox", "0 0 800 260");
-    svg.setAttribute("preserveAspectRatio", "none");
-    container.appendChild(svg);
-    if (!serie || !serie.length) {
-      var t = document.createElementNS(NS, "text");
-      t.setAttribute("x", "20"); t.setAttribute("y", "130"); t.setAttribute("font-size", "14");
-      t.setAttribute("fill", "#8892b0");
-      t.textContent = "Sem dados de latência para este dispositivo no período.";
-      svg.appendChild(t);
+    var serie = (dados && dados.serie) || [];
+    if (!serie.length) {
+      var aviso = document.createElement("p");
+      aviso.className = "vazio";
+      aviso.textContent = dados ? "Sem dados deste dispositivo no período." : "Selecione um dispositivo.";
+      container.appendChild(aviso);
       return;
     }
-    var W = 800, H = 260, PL = 40, PR = 14, PT = 12, PB = 22;
-    var lat = serie.map(function (p) { return Number(p.latencia_ms) || 0; });
-    var max = Math.max.apply(null, lat.concat([1]));
-    var min = Math.min.apply(null, lat.concat([0]));
-    max = max + (max - min || 1) * 0.15;
-    var n = lat.length;
-    var pontos = lat.map(function (v, i) {
-      var x = n === 1 ? (PL + (W - PL - PR) / 2) : PL + (i * (W - PL - PR)) / (n - 1);
-      var y = PT + (1 - (v - min) / (max - min)) * (H - PT - PB);
-      return x.toFixed(1) + "," + y.toFixed(1);
-    });
-    var limite = Number(config.limite_latencia);
-    if (limite > min && limite < max) {
-      var yl = PT + (1 - (limite - min) / (max - min)) * (H - PT - PB);
-      var linhaLimite = document.createElementNS(NS, "line");
-      linhaLimite.setAttribute("x1", PL); linhaLimite.setAttribute("x2", W - PR);
-      linhaLimite.setAttribute("y1", yl); linhaLimite.setAttribute("y2", yl);
-      linhaLimite.setAttribute("stroke", "#f59e0b"); linhaLimite.setAttribute("stroke-dasharray", "4 4");
-      svg.appendChild(linhaLimite);
+    var W = Math.max(280, container.clientWidth - 24), H = 260, PL = 52, PR = 14, PT = 22, PB = 26;
+    var t0 = instante(dados.inicio), t1 = instante(dados.fim);
+    var partes = separarSerie(serie, Math.max(180, 3 * (Number(config.intervalo) || 60)) * 1000);
+    var maior = serie.reduce(function (m, p) { return Math.max(m, Number(p.latencia_ms) || 0); }, 0);
+    var passoY = passoRedondo(Math.max(maior * 1.1, 1), 4);
+    var topo = Math.ceil(Math.max(maior * 1.1, 1) / passoY) * passoY;
+    var x = function (t) { return PL + Math.max(0, Math.min(1, (t - t0) / (t1 - t0))) * (W - PL - PR); };
+    var y = function (v) { return PT + (1 - v / topo) * (H - PT - PB); };
+
+    var svg = svgEl(container, "svg", { width: W, height: H, viewBox: "0 0 " + W + " " + H, role: "img",
+      "aria-label": "Latência ao longo do tempo; os mesmos dados estão na tabela abaixo" });
+
+    for (var v = 0; v <= topo + passoY / 2; v += passoY) {
+      svgEl(svg, "line", { "class": "g-grade", x1: PL, x2: W - PR, y1: y(v), y2: y(v) });
+      svgEl(svg, "text", { "class": "g-texto", x: PL - 8, y: y(v) + 4, "text-anchor": "end" },
+        String(Math.round(v * 100) / 100).replace(".", ","));
     }
-    var linha = document.createElementNS(NS, "polyline");
-    linha.setAttribute("points", pontos.join(" "));
-    linha.setAttribute("fill", "none");
-    linha.setAttribute("stroke", "#3b82f6");
-    linha.setAttribute("stroke-width", "2");
-    svg.appendChild(linha);
+    svgEl(svg, "text", { "class": "g-texto", x: PL - 8, y: 10, "text-anchor": "end" }, "ms");
+
+    var passoX = [5, 10, 15, 30, 60, 120, 180, 240, 360, 720, 1440].filter(function (min) {
+      return (t1 - t0) / (min * 60000) <= (W - PL - PR) / 64;
+    })[0] || 1440;
+    passoX *= 60000;
+    for (var t = Math.ceil(t0 / passoX) * passoX; t <= t1; t += passoX) {
+      if (x(t) < PL + 14 || x(t) > W - PR - 14) continue;
+      svgEl(svg, "text", { "class": "g-texto", x: x(t), y: H - 8, "text-anchor": "middle" }, rotuloHora(t));
+    }
+
+    partes.quedas.forEach(function (q) {
+      svgEl(svg, "rect", { "class": "g-queda", x: x(q.ini), y: PT, height: H - PT - PB,
+        width: Math.max(2, x(q.fim) - x(q.ini)) });
+    });
+    if (partes.quedas.length) {
+      svgEl(svg, "rect", { "class": "g-queda", x: W - PR - 92, y: 3, width: 10, height: 10 });
+      svgEl(svg, "text", { "class": "g-texto", x: W - PR, y: 12, "text-anchor": "end" }, "sem resposta");
+    }
+    if (limite > 0 && limite <= topo) {
+      svgEl(svg, "line", { "class": "g-limite", x1: PL, x2: W - PR, y1: y(limite), y2: y(limite) });
+      svgEl(svg, "text", { "class": "g-texto", x: PL + 4, y: y(limite) - 5 }, "limite " + limite + " ms");
+    }
+    partes.trechos.forEach(function (trecho) {
+      if (trecho.length === 1) {
+        svgEl(svg, "circle", { "class": "g-ponto", cx: x(trecho[0].t), cy: y(trecho[0].v), r: 2 });
+        return;
+      }
+      svgEl(svg, "polyline", { "class": "g-linha", points: trecho.map(function (p) {
+        return x(p.t).toFixed(1) + "," + y(p.v).toFixed(1);
+      }).join(" ") });
+    });
+
+    // Cursor + dica com o ponto mais proximo
+    var cursor = svgEl(svg, "line", { "class": "g-cursor", y1: PT, y2: H - PB, visibility: "hidden" });
+    var marca = svgEl(svg, "circle", { "class": "g-marca", r: 4, visibility: "hidden" });
+    var dica = document.createElement("div");
+    dica.className = "g-dica";
+    dica.hidden = true;
+    container.appendChild(dica);
+    var tempos = serie.map(function (p) { return instante(p.timestamp); });
+    svg.addEventListener("pointermove", function (e) {
+      var px = e.clientX - svg.getBoundingClientRect().left;
+      var alvo = t0 + (px - PL) / (W - PL - PR) * (t1 - t0), i = 0;
+      tempos.forEach(function (t, k) { if (Math.abs(t - alvo) < Math.abs(tempos[i] - alvo)) i = k; });
+      var p = serie[i], online = p.status === "online", cx = x(tempos[i]);
+      cursor.setAttribute("x1", cx); cursor.setAttribute("x2", cx);
+      cursor.setAttribute("visibility", "visible");
+      marca.setAttribute("visibility", online ? "visible" : "hidden");
+      marca.setAttribute("cx", cx); marca.setAttribute("cy", y(Number(p.latencia_ms) || 0));
+      dica.textContent = (online ? Number(p.latencia_ms).toFixed(1) + " ms" : "Sem resposta") + " · " + p.timestamp;
+      dica.hidden = false;
+      dica.style.left = Math.max(12, Math.min(12 + W - dica.offsetWidth, 12 + cx - dica.offsetWidth / 2)) + "px";
+    });
+    svg.addEventListener("pointerleave", function () {
+      cursor.setAttribute("visibility", "hidden");
+      marca.setAttribute("visibility", "hidden");
+      dica.hidden = true;
+    });
   }
+
+  var pedidoLatencia = 0;
 
   async function carregarLatencia() {
     var ip = porId("select-latencia-ip").value;
-    if (!ip) { desenharGrafico([]); return; }
+    var pedido = ++pedidoLatencia;
+    if (!ip) {
+      desenharGrafico(null);
+      porId("latencia-stats").textContent = "Selecione um dispositivo para ver o histórico.";
+      porId("corpo-historico-latencia").innerHTML =
+        '<tr><td colspan="4" class="vazio">Sem dados de latência no período.</td></tr>';
+      return;
+    }
     var dados;
     try {
       dados = await buscar("/api/latencia?ip=" + encodeURIComponent(ip) + "&horas=" + janelaLatenciaHoras);
     } catch (e) { return; }
+    if (pedido !== pedidoLatencia) return;   // o usuario ja trocou de dispositivo ou periodo
     var serie = dados.serie || [];
-    desenharGrafico(serie);
+    var limite = Number(porIp[ip] && porIp[ip].limite_latencia) || Number(config.limite_latencia);
+    desenharGrafico(dados, limite);
     var st = dados.estatisticas || {};
-    porId("latencia-stats").textContent = "Amostras: " + (st.quantidade || 0) + " | Mín: " + st.min +
-      " ms | Média: " + st.media + " ms | Máx: " + st.max + " ms | Última: " + st.ultima + " ms";
-    var limite = Number(config.limite_latencia);
+    porId("latencia-stats").textContent = !serie.length ? "Sem dados no período." :
+      "Disponibilidade: " + st.disponibilidade + "% (" + st.sem_resposta + " de " + serie.length +
+      " verificações sem resposta) | Mín: " + st.min + " ms | Média: " + st.media + " ms | Máx: " + st.max +
+      " ms | Última: " + st.ultima + " ms";
     porId("corpo-historico-latencia").innerHTML = serie.length ? serie.slice(-100).reverse().map(function (a) {
-      var v = Number(a.latencia_ms) || 0;
+      var v = Number(a.latencia_ms) || 0, online = a.status === "online";
       return "<tr><td>" + escapar(a.timestamp) + '</td><td class="ip">' + escapar(ip) + "</td>" +
-        '<td><span class="badge ' + (a.status === "online" ? "passed" : "falha") + '">' +
-        (a.status === "online" ? "ONLINE" : "OFFLINE") + "</span></td>" +
-        '<td class="' + (v > limite ? "pico" : "") + '">' + v.toFixed(1) + " ms</td></tr>";
+        '<td><span class="badge ' + (online ? "passed" : "falha") + '">' +
+        (online ? "ONLINE" : "SEM RESPOSTA") + "</span></td>" +
+        '<td class="' + (v > limite ? "pico" : "") + '">' + (online ? v.toFixed(1) + " ms" : "--") + "</td></tr>";
     }).join("") : '<tr><td colspan="4" class="vazio">Sem dados de latência no período.</td></tr>';
   }
 
@@ -989,7 +1102,8 @@
   }
 
   // ---------------------------------------------- detalhes / snapshot
-  var snapshot = { ip: null, timer: null, url: null, pausado: false, carregando: false };
+  // sessao muda a cada abertura/fechamento: resposta de uma sessao antiga e ignorada
+  var snapshot = { ip: null, timer: null, url: null, pausado: false, carregando: false, sessao: 0 };
 
   function abrirDetalhes(ip) {
     var d = porIp[ip];
@@ -1028,19 +1142,19 @@
 
   async function atualizarSnapshot() {
     if (!snapshot.ip || snapshot.carregando) return;
-    var ip = snapshot.ip;
+    var ip = snapshot.ip, sessao = snapshot.sessao;
     snapshot.carregando = true;
     try {
       var resposta = await fetch("/api/camera/" + encodeURIComponent(ip) + "/snapshot",
         { cache: "no-store", credentials: "same-origin" });
-      if (snapshot.ip !== ip) return;
+      if (snapshot.sessao !== sessao) return;
       if (!resposta.ok) {
         var erro = {};
         try { erro = await resposta.json(); } catch (e) { /* ignora */ }
         throw new Error(erro.erro || ("HTTP " + resposta.status));
       }
       var blob = await resposta.blob();
-      if (snapshot.ip !== ip) return;
+      if (snapshot.sessao !== sessao) return;
       var url = URL.createObjectURL(blob);
       porId("camera-imagem").src = url;
       porId("camera-imagem").hidden = false;
@@ -1048,12 +1162,15 @@
       snapshot.url = url;
       porId("camera-msg").hidden = true;
     } catch (e) {
+      if (snapshot.sessao !== sessao) return;
       porId("camera-msg").hidden = false;
       porId("camera-msg").textContent = "Sem imagem: " + e.message;
     } finally {
-      snapshot.carregando = false;
-      if (snapshot.ip === ip && !snapshot.pausado) {
-        snapshot.timer = setTimeout(atualizarSnapshot, document.hidden ? 5000 : INTERVALO_SNAPSHOT);
+      if (snapshot.sessao === sessao) {
+        snapshot.carregando = false;
+        if (!snapshot.pausado) {
+          snapshot.timer = setTimeout(atualizarSnapshot, document.hidden ? 5000 : INTERVALO_SNAPSHOT);
+        }
       }
     }
   }
@@ -1061,6 +1178,8 @@
   function pararSnapshot() {
     clearTimeout(snapshot.timer);
     snapshot.ip = null;
+    snapshot.sessao += 1;
+    snapshot.carregando = false;
     if (snapshot.url) { URL.revokeObjectURL(snapshot.url); snapshot.url = null; }
   }
 
@@ -1155,7 +1274,34 @@
   }
 
   // -------------------------------------------------------------- ciclo
-  async function recarregar() {
+  // A cada 5 s so vao as metricas do servidor e o sinal do agente. A rede (dispositivos,
+  // eventos, mapas, discos, latencia) e buscada quando ha varredura nova, depois de uma
+  // edicao ou, por garantia, a cada minuto.
+  var ciclo = { varredura: null, completoEm: 0, emCurso: false, repetir: false };
+
+  function recarregar() { return atualizar(true); }
+
+  async function atualizar(tudo) {
+    if (ciclo.emCurso) { ciclo.repetir = ciclo.repetir || tudo; return; }
+    ciclo.emCurso = true;
+    try { await umCiclo(tudo); } finally { ciclo.emCurso = false; }
+    if (ciclo.repetir) { ciclo.repetir = false; await atualizar(true); }
+  }
+
+  async function umCiclo(tudo) {
+    var ok = true, agente = null;
+    try { agente = await buscar("/api/agente"); } catch (e) { ok = false; }
+    if (tudo || !agente || agente.ultima_varredura !== ciclo.varredura || Date.now() - ciclo.completoEm > 60000) {
+      if (await buscarRede()) {
+        ciclo.varredura = agente && agente.ultima_varredura;
+        ciclo.completoEm = Date.now();
+      } else ok = false;
+    }
+    try { atualizarMetricas(await buscar("/api/metricas")); } catch (e) { ok = false; }
+    atualizarStatus(ok, agente);
+  }
+
+  async function buscarRede() {
     var ok = true;
     try {
       todos = await buscar("/api/dispositivos");
@@ -1163,13 +1309,13 @@
       todos.forEach(function (d) { porIp[d.ip] = d; });
       renderizarDispositivos();
       atualizarSelectLatencia();
-      renderizarMapa();
+      // Os pontos mudam de IP junto com o dispositivo; durante a edicao, nao recarrega
+      if (editandoMapa) renderizarMapa(); else await carregarMapas(true);
     } catch (e) { ok = false; }
     try { atualizarEventos(await buscar("/api/eventos")); } catch (e) { ok = false; }
-    try { atualizarMetricas(await buscar("/api/metricas")); } catch (e) { ok = false; }
     try { atualizarDiscos(await buscar("/api/discos")); } catch (e) { /* opcional */ }
-    atualizarStatus(ok);
-    if (porId("select-latencia-ip").value) carregarLatencia();
+    if (porId("select-latencia-ip").value) await carregarLatencia();
+    return ok;
   }
 
   function aplicarTema() {
@@ -1257,7 +1403,14 @@
 
     configurarMapa();
     await recarregar();
-    await carregarMapas(false);
-    setInterval(recarregar, INTERVALO);
+    setInterval(function () { if (!document.hidden) atualizar(false); }, INTERVALO);
+    document.addEventListener("visibilitychange", function () { if (!document.hidden) atualizar(false); });
+    var redesenho = null;
+    window.addEventListener("resize", function () {
+      clearTimeout(redesenho);
+      redesenho = setTimeout(function () {
+        if (ultimoGrafico) desenharGrafico(ultimoGrafico.dados, ultimoGrafico.limite);
+      }, 150);
+    });
   });
 })();

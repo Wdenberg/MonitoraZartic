@@ -10,6 +10,7 @@ e NUNCA com datetime('now') do SQLite, que devolve UTC.
 
 import json
 import os
+import re
 import sqlite3
 import time
 
@@ -96,6 +97,17 @@ CREATE TABLE IF NOT EXISTS cache_geocodificacao (
     criado TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_cache_geocodificacao_criado ON cache_geocodificacao(criado);
+CREATE TABLE IF NOT EXISTS fila_telegram (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    criado TEXT NOT NULL,
+    mensagem TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS estado_agente (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    ultima_varredura REAL NOT NULL,
+    intervalo REAL NOT NULL,
+    duracao REAL NOT NULL
+);
 """
 
 # Colunas adicionadas depois da primeira versao: (tabela, coluna, definicao)
@@ -136,6 +148,8 @@ COLUNAS_MAPA = ["id", "nome", "tipo", "arquivo", "largura", "altura", "ordem", "
                 "centro_lat", "centro_lng", "zoom", "endereco"]
 # Cache de respostas do Nominatim (politica de uso do OSM exige cache)
 RETENCAO_CACHE_GEO_DIAS = 30
+# Alertas que nao puderam ser enviados neste prazo sao descartados
+RETENCAO_FILA_TELEGRAM_DIAS = 7
 
 COLUNAS_DISPOSITIVO = [
     "ip", "mac", "nome", "status", "latencia", "ultimo_visto", "primeira_vista",
@@ -260,6 +274,7 @@ def limpar_antigos(conn, retencao_latencia_dias, retencao_smart_dias, retencao_e
         ("discos_smart", "timestamp", retencao_smart_dias),
         ("eventos", "timestamp", retencao_eventos_dias),
         ("cache_geocodificacao", "criado", retencao_geocodificacao_dias),
+        ("fila_telegram", "criado", RETENCAO_FILA_TELEGRAM_DIAS),
     ]
     for tabela, coluna, dias in regras:
         if not dias or dias <= 0:
@@ -269,6 +284,52 @@ def limpar_antigos(conn, retencao_latencia_dias, retencao_smart_dias, retencao_e
         removidos[tabela] = cur.rowcount
     conn.commit()
     return removidos
+
+
+# ---------------------------------------------------------------------------
+# Fila do Telegram (persistente: sobrevive a queda da internet e a reinicios)
+# ---------------------------------------------------------------------------
+
+def fila_telegram_adicionar(conn, mensagem, maximo):
+    """Enfileira; acima do maximo apaga as mais antigas. Retorna quantas apagou."""
+    conn.execute("INSERT INTO fila_telegram (criado, mensagem) VALUES (?, ?)", (agora(), mensagem))
+    descartadas = conn.execute(
+        "DELETE FROM fila_telegram WHERE id NOT IN "
+        "(SELECT id FROM fila_telegram ORDER BY id DESC LIMIT ?)", (int(maximo),)).rowcount
+    conn.commit()
+    return descartadas
+
+
+def fila_telegram_listar(conn, limite=50):
+    return [(l["id"], l["mensagem"]) for l in conn.execute(
+        "SELECT id, mensagem FROM fila_telegram ORDER BY id LIMIT ?", (int(limite),))]
+
+
+def fila_telegram_remover(conn, ids):
+    conn.executemany("DELETE FROM fila_telegram WHERE id = ?", [(i,) for i in ids])
+    conn.commit()
+
+
+# ---------------------------------------------------------------------------
+# Sinal de vida do agente
+# ---------------------------------------------------------------------------
+
+def registrar_varredura(conn, intervalo, duracao):
+    """Chamado pelo agente ao fim de cada varredura bem-sucedida."""
+    conn.execute("INSERT OR REPLACE INTO estado_agente (id, ultima_varredura, intervalo, duracao) "
+                 "VALUES (1, ?, ?, ?)", (time.time(), float(intervalo), float(duracao)))
+    conn.commit()
+
+
+def estado_agente(conn):
+    """ativo=False se a ultima varredura e mais velha que ~3 ciclos (ou nunca houve)."""
+    linha = conn.execute("SELECT ultima_varredura, intervalo, duracao FROM estado_agente").fetchone()
+    if linha is None:
+        return {"ativo": False, "ultima_varredura": None, "segundos": None}
+    segundos = max(0, int(time.time() - linha["ultima_varredura"]))
+    tolerancia = 3 * max(linha["intervalo"], linha["duracao"]) + 30
+    return {"ativo": segundos <= tolerancia, "segundos": segundos,
+            "ultima_varredura": time.strftime(FORMATO_DATA, time.localtime(linha["ultima_varredura"]))}
 
 
 # ---------------------------------------------------------------------------
@@ -294,6 +355,32 @@ def obter_dispositivo(conn, ip):
         "SELECT %s FROM dispositivos WHERE ip = ?" % _SELECT_DISP, (ip,)
     ).fetchone()
     return dict(linha) if linha else None
+
+
+def mover_dispositivo(conn, antigo, novo):
+    """Passa cadastro, pontos nos mapas e historico para outro IP. Nao faz commit.
+
+    Se ja houver uma linha no IP novo ela e substituida: quem chama garante que
+    ela nao tem nada configurado (ver dispositivo_descartavel). Os eventos antigos
+    ficam com o IP da epoca, como registro do que aconteceu.
+    """
+    for tabela in ("dispositivos", "mapa_pontos", "historico_latencia"):
+        conn.execute("DELETE FROM %s WHERE ip = ?" % tabela, (novo,))
+        conn.execute("UPDATE %s SET ip = ? WHERE ip = ?" % tabela, (novo, antigo))
+    linha = conn.execute("SELECT snapshot_url FROM dispositivos WHERE ip = ?", (novo,)).fetchone()
+    if linha and linha["snapshot_url"]:   # URL propria com o IP escrito por extenso
+        url = re.sub(r"(?<![\d.])%s(?![\d.])" % re.escape(antigo), novo, linha["snapshot_url"])
+        conn.execute("UPDATE dispositivos SET snapshot_url = ? WHERE ip = ?", (url, novo))
+
+
+def dispositivo_descartavel(conn, ip):
+    """True se nao ha linha neste IP ou se ela so foi descoberta (nada configurado)."""
+    linha = conn.execute(
+        """SELECT nome, tipo, portas, limite_latencia, conhecido, manual, bloqueado, silenciado,
+                  snapshot_url, camera_usuario FROM dispositivos WHERE ip = ?""", (ip,)).fetchone()
+    if linha is not None and any(linha):
+        return False
+    return conn.execute("SELECT 1 FROM mapa_pontos WHERE ip = ?", (ip,)).fetchone() is None
 
 
 def listar_eventos(conn, limite=50):
@@ -322,25 +409,38 @@ def historico_discos(conn, limite=None):
 
 
 def historico_latencia(conn, ip, horas=24, limite=None):
-    """Serie de latencia de um IP nas ultimas N horas + estatisticas."""
+    """Serie de um IP nas ultimas N horas + estatisticas.
+
+    Verificacoes sem resposta vem com status 'offline' e latencia_ms None; elas
+    contam na disponibilidade, mas nao em min/media/max.
+    """
     horas = max(1, int(horas))
+    fim = time.time()
+    inicio = time.strftime(FORMATO_DATA, time.localtime(fim - horas * 3600))
     linhas = conn.execute(
         """SELECT timestamp, ip, latencia_ms, status FROM historico_latencia
            WHERE ip = ? AND timestamp >= ?
            ORDER BY timestamp ASC""",
-        (ip, instante_atras(horas * 3600))).fetchall()
+        (ip, inicio)).fetchall()
     serie = [dict(linha) for linha in linhas]
+    for ponto in serie:
+        if ponto["status"] != "online":
+            ponto["latencia_ms"] = None
     if limite:
         serie = serie[-int(limite):]
     latencias = [float(p["latencia_ms"]) for p in serie if p["latencia_ms"] is not None]
     estatisticas = {
         "quantidade": len(latencias),
+        "sem_resposta": len(serie) - len(latencias),
+        "disponibilidade": round(100.0 * len(latencias) / len(serie), 2) if serie else None,
         "min": round(min(latencias), 3) if latencias else 0.0,
         "media": round(sum(latencias) / len(latencias), 3) if latencias else 0.0,
         "max": round(max(latencias), 3) if latencias else 0.0,
         "ultima": round(latencias[-1], 3) if latencias else 0.0,
     }
-    return {"ip": ip, "horas": horas, "serie": serie, "estatisticas": estatisticas}
+    return {"ip": ip, "horas": horas, "inicio": inicio,
+            "fim": time.strftime(FORMATO_DATA, time.localtime(fim)),
+            "serie": serie, "estatisticas": estatisticas}
 
 
 # ---------------------------------------------------------------------------
