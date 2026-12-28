@@ -9,6 +9,9 @@ config.json
 dados/
 exportacoes/
 
+# Logs trazidos de instalacoes (contem senhas)
+MonitorRede logs/
+
 # Python
 __pycache__/
 *.pyc

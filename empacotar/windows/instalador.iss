@@ -1,4 +1,4 @@
-; Inno Setup 6: iscc /DVersao=2.5.0 empacotar\windows\instalador.iss   (depois do PyInstaller)
+; Inno Setup 6: iscc /DVersao=2.5.1 empacotar\windows\instalador.iss   (depois do PyInstaller)
 #ifndef Versao
   #error Informe a versao: iscc /DVersao=x.y.z
 #endif
@@ -31,8 +31,12 @@ Type: filesandordirs; Name: "{app}\_internal"
 [Files]
 Source: "..\..\dist\MonitorRede\*"; DestDir: "{app}"; Flags: recursesubdirs ignoreversion
 
+[INI]
+; So o valor inicial: o programa regrava o arquivo com a porta configurada ao iniciar os servicos
+Filename: "{app}\painel.url"; Section: "InternetShortcut"; Key: "URL"; String: "http://localhost:8081/"; Flags: createkeyifdoesntexist
+
 [Icons]
-Name: "{group}\Painel do Monitor de Rede"; Filename: "http://localhost:8081/"
+Name: "{group}\Painel do Monitor de Rede"; Filename: "{app}\painel.url"
 Name: "{group}\Reiniciar serviços"; Filename: "{app}\MonitorRede.exe"; Parameters: "reiniciar"
 
 [Run]
@@ -40,15 +44,23 @@ Name: "{group}\Reiniciar serviços"; Filename: "{app}\MonitorRede.exe"; Paramete
 ; PCs em que o Edge foi removido (Winhance, OpenWebSearch) o link http passa por um
 ; redirecionador em System32, que um programa de 32 bits nao enxerga ("ShellExecuteEx
 ; falhou; codigo 2").
-Filename: "{win}\explorer.exe"; Parameters: "http://localhost:8081/"; Description: "Abrir o painel (usuário: admin)"; Flags: postinstall nowait skipifsilent; Check: InstalouBem
+Filename: "{win}\explorer.exe"; Parameters: """{app}\painel.url"""; Description: "Abrir o painel (usuário: admin)"; Flags: postinstall nowait skipifsilent; Check: InstalouBem
 
 [UninstallRun]
 Filename: "{app}\MonitorRede.exe"; Parameters: "desinstalar"; Flags: runhidden waituntilterminated; RunOnceId: "Servicos"
+
+[UninstallDelete]
+Type: files; Name: "{app}\painel.url"
 
 [Code]
 var
   PaginaSenha: TInputQueryWizardPage;
   Resultado: Integer;
+
+function EnderecoPainel: String;
+begin
+  Result := GetIniString('InternetShortcut', 'URL', '', ExpandConstant('{app}\painel.url'));
+end;
 
 function PrimeiraVez: Boolean;
 begin
@@ -105,11 +117,12 @@ end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 var
-  Arquivo, Parametros: String;
+  Arquivo, Parametros, Endereco: String;
   Linhas: TArrayOfString;
 begin
   if CurStep <> ssPostInstall then
     Exit;
+  Endereco := EnderecoPainel;
   Parametros := 'instalar';
   Arquivo := ExpandConstant('{tmp}\senha.txt');
   if PaginaSenha.Values[0] <> '' then
@@ -124,5 +137,8 @@ begin
   DeleteFile(Arquivo);
   if Resultado <> 0 then
     SuppressibleMsgBox('O programa foi copiado, mas os serviços não subiram.' + #13#10 +
-      'Veja o motivo em ' + ExpandConstant('{commonappdata}\MonitorRede\dados\logs') + ' (comece por instalacao.log).', mbError, MB_OK, IDOK);
+      'Veja o motivo em ' + ExpandConstant('{commonappdata}\MonitorRede\dados\logs') + ' (comece por instalacao.log).', mbError, MB_OK, IDOK)
+  else if EnderecoPainel <> Endereco then
+    SuppressibleMsgBox('O endereço do painel neste computador é ' + EnderecoPainel + #13#10 +
+      'A porta padrão (8081) pode estar em uso por outro programa. O atalho no menu Iniciar já abre o endereço certo.', mbInformation, MB_OK, IDOK);
 end;

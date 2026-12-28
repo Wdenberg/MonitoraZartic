@@ -105,6 +105,7 @@ dois serviços sobem e o painel abre em `http://localhost:8081` (usuário `admin
 
 - **Serviços:** `MonitorRedeAgente` (conta do sistema) e `MonitorRedePainel` (conta limitada, só grava em `dados`).
 - **Comandos** (terminal como administrador, na pasta do programa): `MonitorRede.exe consultar`, `exportar`, `reiniciar`, `parar`, `iniciar`.
+- **Porta ocupada:** se outro programa já usa a 8081, o instalador escolhe a próxima livre e avisa; o atalho no menu Iniciar abre o endereço certo.
 - **Firewall:** libera o painel só para redes privadas e Tailscale.
 - **Vários IPs na mesma placa** (ex.: `192.168.1.200/24` e `172.20.20.1/24`): na instalação, todas as redes da placa principal entram em `REDES`. Depois, em ⚙️ → Rede, as redes de todas as placas aparecem para marcar.
 - **Unidades de disco:** em ⚙️ → Discos e armazenamento, marque quantas unidades quiser (C:, D:, E:...) para o card de armazenamento.
@@ -119,7 +120,7 @@ push; baixe em *Actions → execução → Artifacts*. À mão, num Windows com 
 ```bat
 pip install pyinstaller
 pyinstaller --noconfirm empacotar/windows/MonitorRede.spec
-iscc /DVersao=2.5.0 empacotar\windows\instalador.iss
+iscc /DVersao=2.5.1 empacotar\windows\instalador.iss
 ```
 
 ## 🔄 Vindo da instalação manual em `/opt`

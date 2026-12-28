@@ -662,6 +662,15 @@ class TestePlataforma(unittest.TestCase):
         leitura.close()
         conn.close()
 
+    def test_porta_livre(self):
+        with socket.socket() as ocupante:
+            ocupante.bind(("127.0.0.1", 0))
+            ocupante.listen()
+            porta = ocupante.getsockname()[1]
+            self.assertFalse(plataforma.porta_livre("127.0.0.1", porta))
+            self.assertFalse(plataforma.porta_livre("0.0.0.0", porta))
+        self.assertTrue(plataforma.porta_livre("127.0.0.1", porta))
+        self.assertFalse(plataforma.porta_livre("203.0.113.7", 0))
 
     @unittest.skipUnless(plataforma.WINDOWS, "so no Windows")
     def test_conta_do_servico_no_windows(self):

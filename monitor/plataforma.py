@@ -121,6 +121,18 @@ def _ping_windows(ip):
     return True, float(tempo) if tempo else round(min(medido, 0.9), 3)
 
 
+def porta_livre(endereco, porta):
+    """True se um servidor conseguiria escutar em endereco:porta agora."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as teste:
+        # No Windows, SO_REUSEADDR dividiria uma porta em uso; a exclusiva e a mesma que o painel pede
+        teste.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE if WINDOWS else socket.SO_REUSEADDR, 1)
+        try:
+            teste.bind((endereco, porta))
+        except OSError:
+            return False
+    return True
+
+
 def tabela_arp():
     """{ip: MAC}. Lanca excecao se nao conseguir ler."""
     if WINDOWS:

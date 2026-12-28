@@ -800,12 +800,7 @@ class Manipulador(BaseHTTPRequestHandler):
         porta = int(novos.get("PORTA", CFG.porta))
         if porta == CFG.porta:
             porta = 0   # a porta atual esta ocupada por nos mesmos
-        try:
-            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as teste:
-                if not plataforma.WINDOWS:   # la essa opcao permite dividir uma porta em uso
-                    teste.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-                teste.bind((novos.get("HOST_BIND", CFG.host_bind), porta))
-        except OSError:
+        if not plataforma.porta_livre(novos.get("HOST_BIND", CFG.host_bind), porta):
             raise ErroHttp(400, "Não é possível usar esse endereço ou porta neste servidor "
                                 "(em uso, reservada ou inexistente)")
 

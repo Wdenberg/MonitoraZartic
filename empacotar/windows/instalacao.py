@@ -10,7 +10,7 @@ import subprocess
 import sys
 import time
 
-from monitor import ajustes, plataforma, primeira_config
+from monitor import ajustes, config, plataforma, primeira_config
 
 import servico
 
@@ -21,6 +21,7 @@ PASTA_CONFIG = os.path.join(PASTA, "config")
 PASTA_DADOS = os.path.join(PASTA, "dados")
 CONFIG = os.path.join(PASTA_CONFIG, "monitor-rede.env")
 REGRA_FIREWALL = "Monitor de Rede"
+ATALHO = os.path.join(os.path.dirname(sys.executable), "painel.url")   # o menu Iniciar aponta para ele
 _SISTEMA, _ADMINS = "*S-1-5-18", "*S-1-5-32-544"
 _SYSTEM32 = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32")
 
@@ -87,10 +88,44 @@ def _firewall():
            "remoteip=LocalSubnet,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,100.64.0.0/10")
 
 
+def escolher_porta(endereco, porta, espera=10):
+    """A propria porta se estiver livre, senao a proxima livre; None se nenhuma servir."""
+    fim = time.monotonic() + espera   # numa atualizacao, o painel antigo pode demorar a solta-la
+    while not plataforma.porta_livre(endereco, porta):
+        if time.monotonic() >= fim:
+            return next((p for p in range(porta + 1, min(porta + 100, 65536))
+                         if plataforma.porta_livre(endereco, p)), None)
+        time.sleep(0.5)
+    return porta
+
+
+def _ajustar_porta():
+    """Outro programa ja usa a porta do painel: troca, senao o servico nunca subiria."""
+    cfg = config.carregar_config()
+    porta = escolher_porta(cfg.host_bind, cfg.porta)
+    if porta is None:
+        print("AVISO: a porta %d esta ocupada e nao achei outra livre em %s" % (cfg.porta, cfg.host_bind))
+    elif porta != cfg.porta:
+        ajustes.salvar(cfg, {"PORTA": str(porta)})
+        print("AVISO: a porta %d ja esta em uso por outro programa; o painel vai usar a %d" % (cfg.porta, porta))
+
+
+def _atalho():
+    cfg = config.carregar_config()
+    host = "localhost" if cfg.host_bind in ("0.0.0.0", "127.0.0.1") else cfg.host_bind
+    endereco = "http://%s:%d/" % (host, cfg.porta)
+    print("Endereco do painel: %s" % endereco)
+    try:
+        with open(ATALHO, "w", encoding="ascii") as saida:
+            saida.write("[InternetShortcut]\nURL=%s\n" % endereco)
+    except OSError as erro:
+        print("AVISO: nao consegui atualizar o atalho do painel: %s" % erro)
+
+
 def instalar(arquivo_senha=None):
     """Primeira instalacao ou atualizacao: pode rodar varias vezes. Mantem config e dados."""
     senha = ler_senha(arquivo_senha)
-    parar()
+    parados = parar()
     for pasta in (PASTA_CONFIG, os.path.join(PASTA_DADOS, "logs")):
         os.makedirs(pasta, exist_ok=True)
     _servicos()         # antes das permissoes: a conta do painel nasce com o servico
@@ -101,6 +136,8 @@ def instalar(arquivo_senha=None):
             saida.write(primeira_config.gerar(modelo, PASTA_DADOS, senha))
         os.replace(CONFIG + ".tmp", CONFIG)
         print("Configuracao criada em %s" % CONFIG)
+    if parados:   # senao a porta pode estar ocupada por nos mesmos
+        _ajustar_porta()
     try:
         _firewall()
     except (RuntimeError, OSError, subprocess.SubprocessError) as erro:
@@ -109,6 +146,7 @@ def instalar(arquivo_senha=None):
 
 
 def iniciar():
+    _atalho()
     for nome in SERVICOS:
         servico.iniciar(nome)
     time.sleep(3)   # um erro de configuracao derruba o servico logo depois de subir
